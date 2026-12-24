@@ -28,6 +28,7 @@ VERSION=r'(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})\.(?:0|[1-9]\d{0,3})'
 NAMES={'adguard':('AdGuardHome',),'tailscale':('tailscale','tailscaled')}
 VENDOR_FILES=frozenset(name for binaries in NAMES.values() for name in binaries)
 KEYS={'adguard':'AdGuard Home v','tailscale':'Tailscale '}
+MANIFEST_LIMIT=256*1024
 
 def require(ok,why):
     if not ok:raise ValueError(why)
@@ -138,19 +139,29 @@ def unpack(artifact,arch,archive,out):
         for path in created:path.unlink(missing_ok=True)
         raise
 
-def verified_entries(base):
-    """Build a digest map for one comparison. Always hash both trees on each call."""
+def parse_manifest(body):
+    """Share the exact same path and duplicate checks for installed and downloaded files."""
     items={}
-    root=base.resolve()
-    for line in (base/'SHA256SUMS').read_text().splitlines():
+    for line in body.splitlines():
         digest,sep,name=line.partition('  ')
         require(sep and re.fullmatch(r'[A-Za-z0-9_./-]+',name) and name not in items and
-                not name.startswith('/') and '..' not in name.split('/'),'Invalid file reference')
-        f=base/name
-        require(f.resolve().is_relative_to(root) and not f.is_symlink() and f.is_file() and
-                sha(f)==validate_pin(digest),'Local file modified. Update canceled')
-        items[name]=digest
+                name!='SHA256SUMS' and not {'','.','..'}.intersection(name.split('/')),
+                'Invalid file reference')
+        items[name]=validate_pin(digest)
+    return items
+
+def verified_entries(base):
+    """Build a digest map for one comparison. Always hash both trees on each call."""
+    root=base.resolve()
+    manifest=base/'SHA256SUMS'
+    require(not manifest.is_symlink() and manifest.is_file() and manifest.stat().st_size<=MANIFEST_LIMIT,
+            'Invalid local manifest')
+    items=parse_manifest(manifest.read_text('ascii'))
     require(all(x in items for x in ('manage','versions','architecture')),'Incomplete manifest')
+    for name,digest in items.items():
+        f=base/name
+        require(f.resolve()==root/name and not f.is_symlink() and f.is_file() and
+                sha(f)==digest,'Local file modified. Update canceled')
     return items
 
 def inventory(base):
@@ -276,7 +287,7 @@ def vendor_scope(installed, target):
     return REGISTRY.encode(changed)
 
 
-def restart_scope(installed, target):
+def restart_scope(installed, target, *, separate_dns=False):
     """Compare verified runtime files, including network apps. Unknown changes use a full restart."""
     prior, incoming = verified_entries(installed), verified_entries(target)
     old, new = prior.keys(), incoming.keys()
@@ -328,7 +339,14 @@ def restart_scope(installed, target):
             key = 'local:'+app
         if not runtime <= old:
             return '@all'
-        if v1[key] != v2[key] or changes & runtime:
+        affected = changes & runtime
+        # The manager can restart the LAN watcher independently on the current
+        # DNS layout. Older installations still need the probe migration and
+        # service rendering. Keep menu-only queries conservative.
+        if (separate_dns and app == 'adguard' and previous >= (1,7,3) and
+                candidate[:2] == (1,7) and affected == {'lan.py'}):
+            affected.clear()
+        if v1[key] != v2[key] or affected:
             restart.append(app)
         changes -= runtime
     if changes or len(restart) == len(apps):
@@ -524,16 +542,16 @@ def stage_manager(current,archive,number,target):
         members=release.infolist()
         require(len(members)<=512 and len(set(release.namelist()))==len(members) and
                 sum(item.file_size for item in members)<=64*1024**2,'Invalid manager archive')
-        pins={}
-        for line in release.read(prefix+'SHA256SUMS').decode('ascii').splitlines():
-            digest,sep,path=line.partition('  ')
-            require(sep and path not in pins and re.fullmatch(r'[a-zA-Z0-9_./-]+',path)
-                    and not path.startswith('/') and '..' not in path.split('/'),'Invalid archive manifest')
-            pins[path]=validate_pin(digest)
+        manifest=release.getinfo(prefix+'SHA256SUMS')
+        require(manifest.file_size<=MANIFEST_LIMIT,'Oversized archive manifest')
+        pins=parse_manifest(release.read(manifest).decode('ascii'))
         require(set(release.namelist())=={prefix+p for p in (*pins,'SHA256SUMS')},'Unexpected archive contents')
 
         def read(name):
-            body=release.read(prefix+name)
+            member=release.getinfo(prefix+name)
+            # Only text files go through this path. Large executables stream separately.
+            require(member.file_size<=2*1024**2,'Oversized manager file')
+            body=release.read(member)
             require(hashlib.sha256(body).hexdigest()==pins[name],'Modified release file')
             return body
 
@@ -684,7 +702,7 @@ if __name__=='__main__':
         elif sys.argv[1]=='vendor-scope':
             print(vendor_scope(C,Path.cwd()))
         elif sys.argv[1]=='restart-scope':
-            print(restart_scope(C,Path.cwd()))
+            print(restart_scope(C,Path.cwd(),separate_dns=True))
         elif sys.argv[1]=='menu-only':
             print('yes' if menu_only(C,Path.cwd()) else 'no')
         elif sys.argv[1]=='delay':

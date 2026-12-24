@@ -28,6 +28,8 @@ WORK = ROOT / 'stopliga'
 HOST = 'hayahora.futbol'
 FEED = '/estado/data.json'
 MAX_BYTES = 16 * 1024 * 1024
+MAX_RECORD = 256 * 1024
+NATIVE_UTC_SUFFIX = sys.version_info >= (3, 11)
 MAX_HOSTS = 16384
 MAX_AGE = 20 * 60
 SENTINELS = {'188.114.96.5', '188.114.97.5'}
@@ -51,7 +53,9 @@ def require(ok, message):
 def timestamp(value, *, precise=False):
     require(isinstance(value, str) and len(value) <= 40, 'Missing feed timestamp')
     try:
-        moment = dt.datetime.fromisoformat(value.removesuffix('Z') + ('+00:00' if value.endswith('Z') else ''))
+        if not NATIVE_UTC_SUFFIX and value.endswith('Z'):
+            value = value[:-1] + '+00:00'
+        moment = dt.datetime.fromisoformat(value)
         require(moment.tzinfo is not None, 'Missing time zone')
         result = moment.timestamp()
         return result if precise else int(result)
@@ -97,10 +101,12 @@ class Stream:
         self.peek()
         while True:
             try:
-                result, self.pos = self.decoder.raw_decode(self.text, self.pos)
+                result, end = self.decoder.raw_decode(self.text, self.pos)
+                require(end - self.pos <= MAX_RECORD, 'Oversized feed record')
+                self.pos = end
                 return result
             except json.JSONDecodeError:
-                require(len(self.text) - self.pos <= 262144, 'Invalid or oversized feed record')
+                require(len(self.text) - self.pos <= MAX_RECORD, 'Invalid or oversized feed record')
                 self.fill()
             except RecursionError:
                 raise Problem('Feed record is nested too deeply') from None
@@ -126,12 +132,38 @@ def provider(value):
     return ' '.join(value.split()).casefold()
 
 
+def remember_report(latest, addr, name, changed, active, cloudflare):
+    """Keep one tuple per address until a second provider actually reports it."""
+    group = latest.get(addr)
+    if group is None:
+        latest[addr] = (name, changed, active, cloudflare)
+        return
+    if isinstance(group, tuple) and group[0] != name:
+        group = latest[addr] = {group[0]: group}
+    previous = group if isinstance(group, tuple) else group.get(name)
+    if previous is not None:
+        if changed < previous[1]:
+            return
+        if changed == previous[1]:
+            if previous[2] == active and previous[3] == cloudflare:
+                return
+            active, cloudflare = None, False
+    report = (name, changed, active, cloudflare)
+    if isinstance(group, tuple):
+        latest[addr] = report
+    else:
+        group[name] = report
+
+
 def parse_feed(source, now, isp='', *, preview=False):
     """Only keep candidates from the last day. All ISPs contribute to the global threshold."""
     stream = Stream(source)
     chosen = provider(isp)
     meta, seen, providers, latest = {}, set(), {}, {}
     names, known = {}, {}
+    # Adjacent reports often share a collection time or address. Retain
+    # just the last validated pair, even for long, mostly unique histories.
+    last_time = last_ip = None
     cutoff = now - 86400 - MAX_AGE
     count = 0
     stream.take('{')
@@ -170,8 +202,11 @@ def parse_feed(source, now, isp='', *, preview=False):
                 changed, active = -1, False
                 for item in changes:
                     require(isinstance(item, dict) and type(item.get('state')) is bool, 'Invalid blocking status')
-                    stamp = timestamp(item.get('timestamp'), precise=True)
-                    require(stamp <= now + 300, 'Future status in feed')
+                    raw = item.get('timestamp')
+                    if last_time is None or raw != last_time:
+                        stamp = timestamp(raw, precise=True)
+                        require(stamp <= now + 300, 'Future status in feed')
+                        last_time = raw
                     if stamp > changed:
                         changed, active = stamp, item['state']
                     elif stamp == changed and item['state'] != active:
@@ -182,13 +217,11 @@ def parse_feed(source, now, isp='', *, preview=False):
                 # Retain only the most recent report for each IP and ISP.
                 if changed < cutoff:
                     continue
-                addr = public_host(row.get('ip'))
-                by_name = latest.setdefault(addr, {})
-                previous = by_name.get(name)
-                if previous is None or changed > previous[0]:
-                    by_name[name] = (changed, active, row.get('description') == 'Cloudflare')
-                elif changed == previous[0] and previous[1:] != (active, row.get('description') == 'Cloudflare'):
-                    by_name[name] = (changed, None, False)
+                raw_ip = row.get('ip')
+                if last_ip is None or raw_ip != last_ip:
+                    addr = public_host(raw_ip)
+                    last_ip = raw_ip
+                remember_report(latest, addr, name, changed, active, row.get('description') == 'Cloudflare')
             stream.take(']')
         if stream.peek() == '}':
             break
@@ -209,7 +242,8 @@ def parse_feed(source, now, isp='', *, preview=False):
         addr, by_name = latest.popitem()
         matches = sentinel = False
         confirmations = 0
-        for name, (changed, active, cloudflare) in by_name.items():
+        reports = (by_name,) if isinstance(by_name, tuple) else by_name.values()
+        for name, changed, active, cloudflare in reports:
             if changed < updated - 86400:
                 continue
             require(active is not None, 'Contradictory status reports in feed')

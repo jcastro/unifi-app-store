@@ -116,6 +116,40 @@ class Feed(unittest.TestCase):
                    '169.254.169.254','fd00::1','fe80::1%lo','::ffff:8.8.8.8','::','\n'):
             with self.subTest(ip=ip),self.assertRaises(ValueError):sl.parse_feed(feed([row(ip)]),NOW)
 
+    def test_provider_promotion_preserves_conflict_and_recovery(self):
+        conflict=[row(),dict(row(),description='Other'),row(name='Other')]
+        for records in itertools.permutations(conflict):
+            with self.assertRaisesRegex(sl.Problem,'Contradictory'):
+                sl.parse_feed(feed(records,blocked=True),NOW)
+            for resolved in ([row(when=NOW+.2),*records],[*records,row(when=NOW+.2)]):
+                result=sl.parse_feed(feed(resolved,blocked=True),NOW,preview=True)
+                self.assertEqual(result['providers'],{'DIGI':1,'Other':1})
+                self.assertEqual(result['hosts'],HOSTS[:1])
+
+    def test_batched_times_and_addresses_are_still_validated(self):
+        history=[row(when=NOW-i) for i in range(260)]
+        result=sl.parse_feed(feed(history+history[::-1],blocked=True),NOW)
+        self.assertEqual(result['hosts'],HOSTS[:1])
+        for entry in (dict(row(),ip=None),dict(row(),ip=[]),row('127.0.0.1'),
+                      dict(row(),stateChanges=[dict(timestamp=[],state=False)]),row(when=NOW+301)):
+            with self.assertRaises(sl.Problem):sl.parse_feed(feed([row(),entry]),NOW)
+
+    def test_utc_suffix_matches_offsets_and_preserves_fractional_order(self):
+        precise=stamp(NOW+.125)
+        for native in (False,sl.NATIVE_UTC_SUFFIX):
+            with patch.object(sl,'NATIVE_UTC_SUFFIX',native):
+                for iso in (precise,precise.replace('Z','+00:00')):
+                    self.assertEqual(sl.timestamp(iso,precise=True),NOW+.125)
+                with self.assertRaises(sl.Problem):sl.timestamp(precise[:-1])
+                with self.assertRaises(sl.Problem):sl.timestamp(None)
+
+    def test_record_limit_also_applies_to_complete_json(self):
+        raw=json.dumps(dict(row(),description='A'*1000)).encode()
+        with patch.object(sl,'MAX_RECORD',len(raw)):
+            self.assertEqual(sl.Stream(io.BytesIO(raw)).value(),json.loads(raw))
+            with self.assertRaisesRegex(sl.Problem,'[Oo]versized'):
+                sl.Stream(io.BytesIO(raw.replace(b'AAA',b'AAAA',1))).value()
+
     def test_streaming_and_bounds(self):
         class Small(io.BytesIO):
             def read(self,n):

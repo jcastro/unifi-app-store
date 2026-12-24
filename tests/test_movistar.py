@@ -5,6 +5,7 @@ from io import StringIO
 import itertools
 import json
 from pathlib import Path
+import shlex
 import subprocess as sp
 import tempfile
 import unittest
@@ -691,11 +692,23 @@ class RoutingRefresh(unittest.TestCase):
             return [line for (table,_),group in groups.items() for line in ['*'+table,*group]]
         saved=render()
         ms.verify_firewall(dev,item,saved)
+        quoted=[s.replace(mark,'"'+mark+'"') for s in saved]
+        with patch.object(ms.shlex,'split',side_effect=AssertionError('unexpected fallback')):
+            ms.verify_firewall(dev,item,quoted)
         altered=[s.replace('-j RETURN','-j ACCEPT') for s in saved]
         gate=ms.chains(dev,mark)['FORWARD']
         flip=saved.copy()
         idx=[i for i,line in enumerate(flip) if line.startswith('-A '+gate+' ')]
         flip[idx[0]],flip[idx[-1]]=flip[idx[-1]],flip[idx[0]]
-        for damaged in (altered, flip, saved+['-A '+gate+' -j RETURN']):
+        for damaged in (altered, flip, saved+['-A '+gate+' -j RETURN'],
+                        quoted+['-A INPUT -m comment --comment "extra words" -j '+gate]):
             with self.assertRaisesRegex(ValueError,'Firewall rules changed'):
                 ms.verify_firewall(dev,item,damaged)
+
+    def test_owner_tokenization_does_not_reinterpret_quotes(self):
+        mark='ucgf-movistar-2-0011223344556677'
+        for value in (mark, '"'+mark+'"', "'"+mark+"'", '"extra words"', '"á 💬"', r'a\ b'):
+            line=f'-A FORWARD -m comment --comment {value} -j RETURN'
+            self.assertEqual(ms.firewall_tokens(line,mark),shlex.split(line))
+        with self.assertRaises(ValueError):
+            ms.firewall_tokens('-A FORWARD --comment "unterminated',mark)

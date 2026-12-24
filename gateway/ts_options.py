@@ -40,10 +40,12 @@ def checked_networks(routes):
 
 def connected(nets):
     if not nets: return
-    inventory=[v.split() for v in run(str(C/'manage'),'lan-records').splitlines() if v.strip()]
+    records=run(str(C/'manage'),'lan-records').splitlines()
+    inventory=[(dev,ip.IPv4Interface(addr).network)
+               for dev,addr in (v.split() for v in records if v.strip())]
     rules=[shlex.split(line) for line in run('iptables','-w','3','-S','UBIOS_INPUT_USER_HOOK').splitlines()]
     for n in nets:
-        interfaces=[d for d,a in inventory if n.subnet_of(ip.IPv4Interface(a).network)]
+        interfaces=[d for d,network in inventory if n.subnet_of(network)]
         require(len(interfaces)==1 and sum(1 for dev,a in inventory if dev==interfaces[0])==1,
                 f'Network {n} does not match exactly one LAN on this gateway.')
         matches=[]
@@ -65,7 +67,9 @@ def public(state,prefs):
     raw=prefs.get('AdvertiseRoutes')
     if raw is None:raw=[]
     require(isinstance(raw,list) and all(isinstance(s,str) for s in raw),'Unrecognized route format.')
-    exit_routes=set(raw)&DEFAULTS
+    unique=set(raw)
+    require(len(unique)==len(raw),'Duplicate advertised routes.')
+    exit_routes=unique&DEFAULTS
     require(not exit_routes or exit_routes==DEFAULTS,'Incomplete exit node advertisement.')
     routes=checked_networks([s for s in raw if s not in DEFAULTS])
     connector=prefs.get('AppConnector',{})
@@ -93,12 +97,17 @@ def info():
     status=local_status()
     return public(status.get('BackendState'),json.loads(ts('debug','prefs')))
 
+def primary_routes(node):
+    routes=node.get('PrimaryRoutes')
+    if routes is None:return []
+    require(isinstance(routes,list) and all(isinstance(s,str) for s in routes),'Unknown primary route format.')
+    return routes
+
 def check():
     status=local_status()
     cur=public(status.get('BackendState'),json.loads(ts('debug','prefs')))
     node=status.get('Self') or {}
-    primary=node.get('PrimaryRoutes') or []
-    require(isinstance(primary,list),'Unknown primary route format.')
+    primary=primary_routes(node)
     return dict(settings=cur,online=node.get('Online') is True,
                 primary=[route for route in cur['subnets'] if route in primary],
                 exit_ready=node.get('ExitNodeOption') is True)
@@ -115,7 +124,7 @@ def report():
     if node.get('Online') is not True:
         print('Tailscale service connection unconfirmed.')
     if cur['subnets']:
-        primary=set(node.get('PrimaryRoutes') or [])
+        primary=primary_routes(node)
         for route in cur['subnets']:
             role='primary' if route in primary else 'primary status unconfirmed · check approval or standby status'
             print('Advertised subnet ·',route,'·',role)
@@ -140,10 +149,15 @@ def args_for(name, nets, exit_node, incoming):
             '--advertise-routes='+','.join(map(str,nets)),
             '--advertise-exit-node='+str(exit_node).lower()]+(['--hostname='+name] if name else [])
 
+def matches(actual,expected):
+    """Subnet order is not a preference. Preserve multiplicity and every other field."""
+    return all((actual[k]==v if k!='subnets' else sorted(actual[k])==sorted(v))
+               for k,v in expected.items())
+
 def wait(expected):
     for _ in range(12):
         actual=info()
-        if all((actual[k]==v if k!='subnets' else sorted(actual[k])==sorted(v)) for k,v in expected.items()):
+        if matches(actual,expected):
             return actual
         time.sleep(1)
     raise ValueError('The node did not confirm the changes. Check its status before continuing.')
@@ -199,7 +213,7 @@ def change(action,*args):
     incoming=inbound_flag=='true'
     wanted=dict(old,hostname=name,subnets=list(map(str,nets)),exit_node=exit_node,incoming=incoming)
     options=args_for(name,nets,exit_node,incoming)
-    if wanted!=old:
+    if not matches(old,wanted):
         sent=False
         try:
             ts('set',*options)
@@ -210,7 +224,7 @@ def change(action,*args):
             # nothing, avoid another write or pausing a healthy node.
             if not sent:
                 try:
-                    unchanged=info()==old
+                    unchanged=matches(info(),old)
                 except (ValueError,OSError,sp.SubprocessError):
                     unchanged=False
                 if unchanged:

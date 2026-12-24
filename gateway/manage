@@ -1061,6 +1061,18 @@ select_restarts() {
     done
 }
 
+# A change to lan.py alone does not require stopping a healthy resolver
+# or its HTTPS proxy. Compare the two verified releases in either direction.
+refresh_dns_watcher() {
+    local scope=$1 other=$2
+    [[ $scope != @all && -f $D/lan.json && -f $C/lan.py ]] || return 0
+    [[ $scope != both && "+$scope+" != *+adguard+* ]] || return 0
+    if [[ $other =~ ^rel\.[A-Za-z0-9]+$ && ! -L $D/$other && -f $D/$other/lan.py &&
+          ! -L $D/$other/lan.py ]] && cmp -s "$D/$other/lan.py" "$C/lan.py"; then return 0; fi
+    log 'Refreshing LAN DNS rules. AdGuard and its dashboard stay online.'
+    systemctl restart "$LAN"
+}
+
 # An interrupted deployment may still point at the old release. A completed
 # rollback must match both ends of the switch, just like vendor updates.
 rollback_restarts() {
@@ -1157,6 +1169,7 @@ restore_previous() {
     elif [[ $restart != @none ]]; then
         restore_units
     fi
+    refresh_dns_watcher "$restart" "$failed"
     APPS=$full_selection
     parse_apps
     check
@@ -1490,7 +1503,7 @@ deploy() {
             restart=$(python3 -IB ./updates.py restart-scope)
             if [[ $restart == @none ]]; then
                 check
-                log 'Only the manager changed. Services will keep running.'
+                log 'No app restart needed.'
             elif [[ $restart != @all ]]; then
                 log "Only these apps need a restart · $restart"
             fi
@@ -1569,6 +1582,7 @@ deploy() {
         fi
     fi
     if [[ $restart != @all ]]; then
+        refresh_dns_watcher "$restart" "$old"
         APPS=$full_selection
         parse_apps
     fi

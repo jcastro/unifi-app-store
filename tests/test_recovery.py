@@ -221,6 +221,31 @@ restore_previous
                 self.assertGreaterEqual(events.count('checked'),2)
                 if stops:self.assertLess(events.index('verified'),events.index(stops[0]))
 
+    def test_watcher_update_and_rollback_preserve_the_resolver_and_panel(self):
+        for plan in ('@none','stopliga'):
+            with self.subTest(plan=plan):
+                events=self.run_manager('PLAN='+plan+'\n'+r'''
+echo revised > lan.py
+deploy update
+[[ "$C/AdGuardHome" -ef "$D/rel.old/AdGuardHome" && "$C/ucg-helper" -ef "$D/rel.old/ucg-helper" ]]
+echo edited > "$D/agh/AdGuardHome.yaml"
+restore_previous
+[[ $(cat "$D/agh/AdGuardHome.yaml") == edited ]]
+''')
+                self.assertEqual(events.count('restart ucgf-dns.service'),2)
+                self.assertFalse(any('ucgf-adguard' in e or 'ucgf-panel' in e for e in events))
+
+    def test_paused_lan_filter_stays_paused_during_a_watcher_update(self):
+        events=self.run_manager(r'''
+PLAN=@none
+mv "$D/lan.json" "$D/lan-paused.json"
+echo revised > lan.py
+deploy update
+restore_previous
+[[ ! -e $D/lan.json && -f $D/lan-paused.json ]]
+''')
+        self.assertFalse(any('ucgf-dns' in e for e in events))
+
     def test_script_change_reuses_identical_binary_even_if_daemon_restarts(self):
         self.run_manager(r'''
 PLAN=tailscale

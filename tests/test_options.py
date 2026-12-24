@@ -52,8 +52,31 @@ class Settings(unittest.TestCase):
     def test_exit_and_subnets(self):
         data=ts.public('Running',prefs(ShieldsUp=False,AdvertiseRoutes=['::/0','0.0.0.0/0','10.25.0.0/24']))
         self.assertEqual(data,current(exit_node=True,subnets=['10.25.0.0/24'],incoming=True))
-        for items in [['::/0'],['0.0.0.0/0'],['10.2.0.0/15'],['1.1.1.1/32'],['10.2.0.0/16','10.2.0.0/17']]:
+        for items in [['::/0'],['0.0.0.0/0'],['::/0','0.0.0.0/0','::/0'],
+                      ['10.2.0.0/15'],['1.1.1.1/32'],['10.2.0.0/16','10.2.0.0/17']]:
             with self.assertRaises(ValueError):ts.public('Running',prefs(AdvertiseRoutes=items))
+    def test_subnet_order_never_triggers_a_write_or_rollback(self):
+        routes=['10.22.0.0/24','10.23.0.0/24']
+        old=current(incoming=True,subnets=routes)
+        other=dict(old,subnets=routes[::-1])
+        with patch.object(ts,'connected') as connected,patch.object(ts,'ts') as command:
+            with patch.object(ts,'info',return_value=old):
+                ts.change('ts-options',','.join(other['subnets']),'false','true','gateway')
+                connected.assert_called_once()
+                command.assert_not_called()
+            command.side_effect=ValueError('not sent')
+            with patch.object(ts,'info',side_effect=[old,other]),self.assertRaisesRegex(ValueError,'verified'):
+                ts.change('ts-options',','.join(routes),'true','true','gateway')
+            command.assert_called_once()
+        self.assertFalse(ts.matches(dict(old,subnets=routes[:1]*2),old))
+    def test_malformed_primary_routes_never_confirm_approval(self):
+        for routes in ('10.22.0.0/24',{},False,[{}]):
+            status={'BackendState':'Running','Self':{'Online':True,'PrimaryRoutes':routes}}
+            for operation in (ts.report,ts.check):
+                with patch.object(ts,'local_status',return_value=status),patch.object(
+                        ts,'ts',return_value=json.dumps(prefs(AdvertiseRoutes=['10.22.0.0/24']))), \
+                        self.assertRaisesRegex(ValueError,'primary route'):
+                    operation()
     def test_malformed_prefs(self):
         for val in [prefs(ShieldsUp=1),prefs(Hostname='bad\nvalue'),prefs(AdvertiseRoutes='all'),
                     prefs(AdvertiseRoutes={}),{},None]:
@@ -434,6 +457,40 @@ class DNSChains(unittest.TestCase):
                      '-A ZONE --comment café -j ACCEPT', '-A ZONE -m comment --comment "" -j DROP'):
             self.assertEqual(lan.tokens(line),shlex.split(line))
         with self.assertRaises(ValueError):lan.tokens('-A ZONE --comment "unterminated')
+
+    def test_watch_rechecks_after_expiry_or_any_inventory_change(self):
+        zone=self.row['zone']
+        row=dict(dev='br4',addr='172.22.4.1/24',src='172.22.4.0/24',zone=zone)
+        self.rules[lan.HOOK]=[['-i','br4','-j',zone]]
+        self.rules[zone]=[['-p',p,'-m',p,'--dport','53','-j','ACCEPT'] for p in lan.PROTOS]+[['-j','DROP']]
+        def watch(previous=None):
+            self.ipt.reset_mock()
+            return lan.check_policy([row],1053,apply=True,previous=previous)
+        with patch.object(lan,'available',return_value=[('br4',row['addr'])]) as live, \
+             patch.object(lan.time,'monotonic',return_value=0) as now:
+            self.assertIsNone(watch())  # A write never seeds a trusted snapshot.
+            previous=watch()
+            self.assertIsNotNone(previous)
+            now.return_value=119
+            self.assertIs(watch(previous),previous)
+            self.assertEqual(self.ipt.call_args_list,[call('nat','-S'),call('filter','-S')])
+            now.return_value=120
+            previous=watch(previous)
+            self.assertIn('-C',[c.args[1] for c in self.ipt.call_args_list])
+            live.return_value=[('br5',row['addr'])]
+            with self.assertRaisesRegex(ValueError,'LAN or its zone'):watch(previous)
+            live.return_value=[('br4',row['addr'])]
+            redirect=lan.actions(row,'udp',1053)[1]
+            chain=lan.chain_id(redirect)
+            expected=self.rules[chain][0][-1]
+            self.rules[chain][0][-1]='172.22.4.1:9999'
+            with self.assertRaises(ValueError):watch(previous)
+            self.rules[chain][0][-1]=expected
+            self.rules['PREROUTING'].remove(lan.link(redirect)[2])
+            self.assertIsNone(watch(previous))
+            self.assertIn(lan.link(redirect)[2],self.rules['PREROUTING'])
+            self.rules[zone].insert(0,['-j','DROP'])
+            with self.assertRaisesRegex(ValueError,'deny policy'):watch(previous)
 
     def test_two_lans_reuse_one_snapshot_per_table_until_the_next_pass(self):
         zone=self.row["zone"]

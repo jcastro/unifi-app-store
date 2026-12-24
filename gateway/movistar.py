@@ -452,6 +452,14 @@ def firewall_key(table, spec):
     return table, chain, tuple(sorted(key))
 
 
+def firewall_tokens(line, marker):
+    """Fast path for our own rules. iptables-save normally quotes only the owner tag."""
+    bare = line.replace(f' --comment "{marker}" ', f' --comment {marker} ', 1)
+    if bare.isascii() and '"' not in bare and "'" not in bare and '\\' not in bare:
+        return bare.split()
+    return shlex.split(line)
+
+
 def verify_firewall(dev, item, lines):
     marker = item['marker']
     gates = set(chains(dev, marker).values())
@@ -473,7 +481,7 @@ def verify_firewall(dev, item, lines):
         if line.startswith('*'):
             table = line[1:]
         elif line.startswith('-A ') and (marker in line or any(name in line for name in gates)):
-            spec = shlex.split(line)
+            spec = firewall_tokens(line, marker)
             require(marker in spec, error)
             key = firewall_key(table, spec[1:])
             actual.setdefault(key[:2], []).append(key)

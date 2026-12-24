@@ -20,6 +20,7 @@ OLD_TAG = 'ucgf-dns-lan-v2'
 PRIVATE = tuple(map(ip.ip_network, ['10.0.0.0/8','172.16.0.0/12','192.168.0.0/16']))
 ZONES = r'UBIOS_(?:LAN|GUEST|CUSTOM[0-9]+)_LOCAL_USER'
 PROTOS = ('udp','tcp')
+FULL_CHECK_SECONDS = 120
 
 def require(ok, message):
     if not ok:
@@ -178,12 +179,14 @@ def exact(rule):
     return ipt(table, '-C', chain, *opts, absent=True) is not None
 
 
-def inventory(table, chains=None):
+def inventory(table, chains=None, fingerprints=None):
     """Collect just the definitions and references in our own namespace."""
     state = {}
-    for line in ipt(table, '-S').splitlines():
-        # Collect only the requested parent chains for this pass. Retain all
-        # exact kernel checks before trusting or modifying a managed rule.
+    listing = ipt(table, '-S')
+    if fingerprints is not None:
+        fingerprints.append(hashlib.sha256(listing.encode()).digest())
+    for line in listing.splitlines():
+        # Collect only the requested parent chains for this pass.
         row = None
         if chains is not None and line.startswith('-A '):
             parts = line.split(None, 2)
@@ -271,6 +274,8 @@ def remove(rule, state=None):
     if chain_id(rule) in state:
         detach(rule, state)
         retire(rule)
+        return True
+    return False
 
 
 def ensure(rule, position=None, state=None):
@@ -289,6 +294,7 @@ def ensure(rule, position=None, state=None):
             ipt(table, '-I', parent, str(position), *entry)
         else:
             ipt(table, '-A', parent, *entry)
+    return not (ready and connected)
 
 def clean(rows,port):
     """Stop forwarding all VLANs first. Inspect each table once per phase."""
@@ -308,7 +314,8 @@ def clean(rows,port):
                 except errors as e:failures.append(str(e))
     require(not failures,'Could not remove all managed DNS rules')
 
-def check_policy(rows,port,apply=False,verify=False):
+def check_policy(rows,port,apply=False,verify=False,*,previous=None):
+    """Reuse exact checks only for a recent, unchanged, read-only watcher pass."""
     parsed=validate(rows)
     if 'target' in rows[0]:
         require((D/'address').read_text().strip()==rows[0]['addr'],'The LAN serving DNS has changed')
@@ -316,7 +323,16 @@ def check_policy(rows,port,apply=False,verify=False):
     parents={'PREROUTING':[]}
     zones={row['zone']:[] for row in rows}
     zones[HOOK]=[]
-    data={'nat':inventory('nat',parents),'filter':inventory('filter',zones)}
+    fingerprints=[] if apply else None
+    data={'nat':inventory('nat',parents,fingerprints),'filter':inventory('filter',zones,fingerprints)}
+    if apply:
+        # Both full tables and the live LAN inventory are read every time.
+        # Never retain the listings or assume a successful write is already visible.
+        key=(tuple(fingerprints),port,json.dumps([rows,devs],sort_keys=True))
+        now=time.monotonic()
+        if previous is not None and previous[0]==key and 0<=now-previous[1]<FULL_CHECK_SECONDS:
+            return previous
+        changed=False
     order=parents['PREROUTING']
     require(not any(OLD_TAG in token for rule in order for token in rule),'Rules from a previous manager remain. Check DNS before continuing.')
     own=[i for i,r in enumerate(order) if len(r)>=4 and r[-2]=='-j' and r[-1].startswith('UCGF_LAN_')]
@@ -343,16 +359,18 @@ def check_policy(rows,port,apply=False,verify=False):
                 # An insertion or removal shifts the following rule numbers.
                 # Re-read this zone for subsequent protocols and LANs.
                 linked=bool(data['filter'].get(chain_id(allow),(0,0,0))[2])
-                if pos: ensure(allow,pos,data['filter'])
-                else: remove(allow,data['filter'])
+                if pos: changed |= ensure(allow,pos,data['filter'])
+                else: changed |= remove(allow,data['filter'])
                 if linked!=bool(pos):permissions.pop(chain,None)
-                ensure(nat_rule,state=data['nat'])
+                changed |= ensure(nat_rule,state=data['nat'])
             elif verify:
                 present = exists(allow,data['filter']) if pos else chain_id(allow) not in data['filter']
                 require(exists(nat_rule,data['nat']) and present,'Incomplete rules')
             else:
                 reserve(nat_rule,data['nat'])
                 reserve(allow,data['filter'])
+    if apply and not changed:
+        return key,now
 
 PROBE_NAME='dns-healthcheck.test'
 OLD_PROBE='ucg-block.test'
@@ -1404,13 +1422,15 @@ def main(action,*args):
         clean(rows,port)
     elif action=='watch':
         last=''
+        previous=None
         while FILE.exists():
             try:
                 healthy(rows,port)
-                check_policy(rows,port,apply=True)
+                previous=check_policy(rows,port,apply=True,previous=previous)
                 if last:print('Local DNS restored',flush=True)
                 last=''
             except (OSError,ValueError,RuntimeError,sp.TimeoutExpired) as e:
+                previous=None
                 clean(rows,port)
                 if str(e)!=last:print('Native DNS active ·',e,flush=True)
                 last=str(e)

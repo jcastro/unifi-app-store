@@ -151,6 +151,30 @@ class SafeRelease(unittest.TestCase):
         self.replace('on-boot','new recovery script')
         self.assertEqual(up.restart_scope(self.old,self.new),'@all')
 
+    def test_only_compatible_lan_code_can_reload_separately(self):
+        self.network_installation()
+        def revision(root,number):
+            file=root/'versions'
+            file.write_text('UniFi Gateway '+number+' · '+file.read_text().split(' · ',1)[1])
+            up.refresh_manifest(root,self.names)
+        def scope():
+            return up.restart_scope(self.old,self.new,separate_dns=True)
+        revision(self.old,'1.7.2')
+        revision(self.new,'1.7.4')
+        self.replace('lan.py','modified policy watcher')
+        self.assertEqual(scope(),'adguard')
+        revision(self.old,'1.7.3')
+        self.assertEqual(scope(),'@none')
+        self.assertFalse(up.menu_only(self.old,self.new))
+        self.replace('local/stopliga.py','new policy app')
+        self.assertEqual(scope(),'stopliga')
+        for name in ('dns.service','adguard.service','AdGuardHome','ucg-helper','panel.service'):
+            self.replace(name,'modified component')
+            self.assertEqual(scope(),'adguard+stopliga')
+            self.replace(name,(self.old/name).read_text())
+        self.replace('versions',(self.new/'versions').read_text().replace('v1.0.3','v1.0.4'))
+        self.assertEqual(scope(),'adguard+stopliga')
+
     def test_runtime_changes_are_scoped_for_every_combination(self):
         self.network_installation()
         runtime={'adguard':'lan.py','movistar':'local/movistar.service',
@@ -201,6 +225,23 @@ class SafeRelease(unittest.TestCase):
     def test_untracked_change(self):
         (self.old/'tailscaled').write_text('unexpected change')
         with self.assertRaisesRegex(ValueError,'modified'):up.menu_only(self.old,self.new)
+    def test_manifest_paths_must_be_unique_and_canonical(self):
+        body=(self.old/'SHA256SUMS').read_text()
+        for alias in ('manage','./manage','ui/./router.py','ui//router.py','/other','ui/../manage',
+                      'ui/','SHA256SUMS'):
+            with self.subTest(alias=alias),self.assertRaisesRegex(ValueError,'file reference'):
+                up.parse_manifest(body+'a'*64+'  '+alias+'\n')
+    def test_manifest_and_directories_must_not_be_symlinks(self):
+        for name in ('ui','SHA256SUMS'):
+            original=self.old/name
+            alias=self.old/(name+'.bak')
+            original.rename(alias)
+            original.symlink_to(alias.name)
+            with self.assertRaises(ValueError):up.inventory(self.old)
+            original.unlink()
+            alias.rename(original)
+        with patch.object(up,'MANIFEST_LIMIT',32),self.assertRaises(ValueError):
+            up.inventory(self.old)
     def test_malformed_status(self):
         status=self.old/'last-update.json'
         with patch.object(up,'D',self.old):
@@ -320,6 +361,16 @@ class ManagerUpdates(unittest.TestCase):
             with patch.object(up.sp,'run') as deploy:
                 up.manager('manager-daily')
                 deploy.assert_not_called()
+
+    def test_oversized_archive_manifest_is_rejected_before_staging(self):
+        import zipfile
+        target=self.data/'next'
+        target.mkdir()
+        with zipfile.ZipFile(self.archive,'w',compression=zipfile.ZIP_DEFLATED) as bundle:
+            bundle.writestr(self.archive.stem+'/SHA256SUMS',b'A'*(up.MANIFEST_LIMIT+1))
+        with self.assertRaisesRegex(ValueError,'Oversized'):
+            up.stage_manager(self.old,self.archive,'1.4.15',target)
+        self.assertEqual(list(target.iterdir()),[])
 
     def test_staged_manager_keeps_app_and_rechecks_after_24_hours(self):
         def apply(args,cwd,check):

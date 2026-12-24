@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.7.4](https://github.com/jcastro/unifi-app-store/releases/tag/v1.7.4) · 2026-12-24
+
+**Less work on the gateway during routine checks and updates**
+
+- **AdGuard Home.** The DNS monitor still checks filtering over UDP and TCP, the LAN configuration and both firewall tables on every pass. It skips redundant checks on unchanged rules for at most two minutes. An update from 1.7.3 can reload the monitor while keeping the resolver and dashboard running. UniFi may briefly answer without filtering while the monitor reloads.
+- **StopLiga 0.1.3** uses less memory when processing large feeds, preserves reports from multiple providers and rejects oversized records.
+- **Tailscale** now recognizes the same subnets in a different order. Saving settings no longer triggers an unnecessary write or recovery in that case.
+- **Movistar Triple VLAN 0.2.4** checks common firewall rules faster and keeps the full parser for quoted or escaped values. TV and phone remain experimental.
+- **Package checks** reject ambiguous paths, duplicate entries and oversized update files before switching releases.
+- **How to update.** With StopLiga or Movistar installed, rerun the [installer](https://github.com/jcastro/unifi-app-store/blob/v1.7.4/README.md#quick-start) and choose **Updates → Update and keep selected apps and data**. Updated services may briefly restart. Otherwise open `unifistore` and choose **Updates → Manager updates → Check for stable updates**.
+
 ## [1.7.3](https://github.com/jcastro/unifi-app-store/releases/tag/v1.7.3) · 2026-12-24
 
 **Movistar Triple VLAN 0.2.3 · recover TV and phone routes after a UniFi refresh**

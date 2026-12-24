@@ -53,7 +53,8 @@ def run(base,uid,gid,stack):
     native.settimeout(4)
     lan.D=base
     lan.FILE=base/'lan.json'
-    lan.FILE.write_text(json.dumps([dict(dev='br8',addr=GW+'/24',src='10.73.8.0/24',zone=ZONE)]))
+    row=dict(dev='br8',addr=GW+'/24',src='10.73.8.0/24',zone=ZONE)
+    lan.FILE.write_text(json.dumps([row]))
     (base/'ports.conf').write_text('1053 13000 13443')
     cfg=base/'quiet.yaml'
     raw=ucg.config('',ucg.lan(GW+'/24'),trial=True).decode()
@@ -100,13 +101,22 @@ def run(base,uid,gid,stack):
     steps=[]
     def tick(seconds):
         steps.append(seconds)
-        if len(steps)==1:
+        if len(steps)<3:
+            return  # Install rules, then validate them on a read-only pass.
+        if len(steps)==3:
+            # Simulate a partial controller refresh after a steady-state check.
+            lookup('dns-healthcheck.test')
+            table,chain,opts=lan.link(lan.actions(row,'udp',1053)[1])
+            lan.ipt(table,'-D',chain,*opts)
+        elif len(steps)==4:
+            lookup('dns-healthcheck.test')  # The very next pass must repair it.
+        elif len(steps)==5:
             verify()
             stop()
             cfg.write_text(cfg.read_text().replace('  ignored_enabled: true','  ignored_enabled: false')
                            .replace('    - dns-healthcheck.test','    - existing.test'))
             lan.migrate_probe(cfg)
-        elif len(steps)==2:
+        elif len(steps)==6:
             lookup('dns-healthcheck.test',fallback=True)
             start()
         else:
@@ -117,8 +127,8 @@ def run(base,uid,gid,stack):
          patch.object(lan,'time',wraps=time) as clock:
         clock.sleep.side_effect=tick
         lan.main('watch')
-    assert steps==[15,3,15],steps
-    print('Fresh and migrated AdGuard · quiet probes, visible control, native fallback and automatic recovery passed')
+    assert steps==[15,15,15,15,15,3,15],steps
+    print('Fresh and migrated AdGuard · quiet probes, rule repair, native fallback and automatic recovery passed')
 
 
 if __name__=='__main__':

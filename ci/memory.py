@@ -40,35 +40,46 @@ def exercise(data):
         return result
     def check_limit(mib):
         for _ in range(40):
-            if (group/'memory.max').read_text().strip()==str(mib*1024**2):return
+            actual=(group/'memory.max').read_text().strip()
+            if actual==str(mib*1024**2):return
             time.sleep(.1)
-        raise RuntimeError(f'Running service did not receive {mib} MiB')
+        raise RuntimeError(f'Expected {mib} MiB in memory.max, found {actual} bytes')
     def apply(mode):
         # Substitute only the private paths. Read actual RAM and cgroup files.
         code=('import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); '
               'from gateway import lan; lan.D=Path(sys.argv[2]); lan.AG_UNIT=Path(sys.argv[3]); '
               'lan.main(sys.argv[4])')
         run('/usr/bin/python3','-IB','-c',code,ROOT,data,unit,'memory-'+mode)
+    # A small runner may expose less than its nominal RAM. Assert the exact
+    # 20% ceiling in 16 MiB steps, independently of the implementation.
+    total=next(int(line.split()[1])//1024 for line in Path('/proc/meminfo').read_text().splitlines()
+               if line.startswith('MemTotal:'))
+    parent=(group.parent/'memory.max').read_text().strip()
+    if parent!='max':total=min(total,int(parent)//1024**2)
+    ceiling=max(192,total//80*16)
+    initial_cap=224 if ceiling>=256 else 192
+    grown=min(304,ceiling)
+    if grown<initial_cap+32:grown=initial_cap
     try:
-        cache(5)
+        cache(5 if initial_cap==224 else 1)
         apply('install')
         run('systemctl','daemon-reload')
         ctl('start')
         before=pid()
-        check_limit(224)
+        check_limit(initial_cap)
         cache(15)
         apply('recover')
-        check_limit(304)
+        check_limit(grown)
         cache(1)
         apply('recover')
-        check_limit(304)
+        check_limit(grown)
         if pid()!=before or settings.read_text()!=initial:raise RuntimeError('Service was disrupted')
         ctl('stop')
         run('rm','--',unit)
         apply('recover')
         ctl('start')
         check_limit(192)
-        print('Actual cgroup limits, PID stability and missing-unit recovery passed')
+        print(f'Actual cgroup {initial_cap} -> {grown} -> {grown} -> 192 MiB, PID stability and recovery passed')
     finally:
         run('systemctl','stop',unit.name,check=False)
         run('rm','-f','--',unit)
