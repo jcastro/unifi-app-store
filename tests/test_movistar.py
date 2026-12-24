@@ -228,9 +228,13 @@ class Lifecycle(unittest.TestCase):
     def test_firewall_and_routing_are_scoped(self):
         for dev,service in ms.devices(SETTINGS).items():
             for rule in ms.forwarding(dev,service,'owner'):
+                if '-N' in rule:
+                    self.assertIn(rule[-1], ms.chains(dev, 'owner').values())
+                    continue
                 self.assertIn('owner',rule)
+                self.assertNotIn('ACCEPT',rule)
                 self.assertFalse(set(rule)&{'-F','-P','-X','OUTPUT','DNAT','REDIRECT'})
-                if 'ACCEPT' in rule and 'FORWARD' in rule:
+                if 'RETURN' in rule and ms.chains(dev, 'owner')['FORWARD'] in rule:
                     self.assertIn(dev,rule)
                     self.assertIn('-i',rule)
                     self.assertIn('-o',rule)
@@ -425,13 +429,13 @@ class Lifecycle(unittest.TestCase):
         with patch.object(ms,'CONFIG',path),patch.object(ms,'inventory',return_value=STATE), \
                 patch.object(ms,'create'),patch.object(ms.sp,'Popen',return_value=proc), \
                 patch.object(ms,'verify_live') as check,patch.object(ms,'ready') as ready, \
-                patch.object(ms,'restore_policies') as restore,patch.object(ms.time,'sleep') as sleep:
+                patch.object(ms,'rule_listener',return_value=None),patch.object(ms,'restore_policies') as restore,patch.object(ms.time,'sleep') as sleep:
             with self.assertRaisesRegex(ValueError,'unexpectedly'):
                 ms.serve()
             check.assert_called_once_with(selected('tv'))
             ready.assert_called_once()
             restore.assert_not_called()
-            self.assertEqual([c.args[0] for c in sleep.call_args_list],[0.25, ms.RECONCILE])
+            self.assertEqual([c.args[0] for c in sleep.call_args_list],[0.25])
 
     def test_restore_policies_readds_rules_removed_by_unifi(self):
         def lines(items):
@@ -443,12 +447,14 @@ class Lifecycle(unittest.TestCase):
         tv=list(ms.policies(ms.TV,SETTINGS['tv']))
         voice=list(ms.policies(ms.VOICE,SETTINGS['voice']))
         kept=lines([(ms.TV,s) for s in tv[1:]]+[(ms.VOICE,s) for s in voice])
-        with patch.object(ms,'read',return_value=kept),patch.object(ms,'command') as cmd:
-            self.assertTrue(ms.restore_policies())
+        full=kept+'\n'+lines([(ms.TV,tv[0])])
+        with patch.object(ms,'read',side_effect=[kept,full]),patch.object(ms,'command') as cmd, patch.object(ms,'verify_network') as verify:
+            self.assertTrue(ms.restore_policies(SETTINGS))
+            verify.assert_called_once_with(SETTINGS,state)
             cmd.assert_called_once_with(tv[0])
         with patch.object(ms,'read',return_value=kept+'\n'+lines([(ms.TV,tv[0])])), \
                 patch.object(ms,'command') as cmd:
-            self.assertFalse(ms.restore_policies())
+            self.assertFalse(ms.restore_policies(SETTINGS))
             cmd.assert_not_called()
 
     def test_one_foreign_link_does_not_prevent_cleanup_of_the_other(self):
@@ -556,3 +562,140 @@ class Ports(unittest.TestCase):
             self.assertIn(('eth4', 2), state['vlans'])
             self.assertTrue(state['forwarding'])
             self.assertEqual(state['lans'], {'br0': '10.73.0.1/24'})
+
+
+class RoutingRefresh(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        runtime = patch.object(ms, 'RUN', Path(tmp.name))
+        runtime.start()
+        self.addCleanup(runtime.stop)
+        self.cfg = selected('voice')
+        self.spec = next(ms.policies(ms.VOICE, self.cfg['voice']))
+        self.line = ' '.join(ms.rule_key(ms.VOICE, self.spec))
+        self.state = {ms.VOICE: dict(parent='eth4', service=self.cfg['voice'], policies=1)}
+        ms.save(self.state)
+
+    def test_partial_cleanup_skips_a_replaced_policy_and_preserves_a_changed_rule(self):
+        marker = 'ucgf-movistar-3-0011223344556677'
+        self.state[ms.VOICE].update(gates=True, marker=marker, firewall=2)
+        ms.save(self.state)
+        foreign = self.line.replace('lookup', 'fwmark 1 lookup')
+        stale = '-A FORWARD -m comment --comment '+marker+' -j DROP'
+        with patch.object(ms, 'owner', return_value=False), \
+                patch.object(ms, 'read', side_effect=[foreign, stale, foreign, '']), \
+                patch.object(ms, 'command', return_value=Mock(returncode=0)) as cmd:
+            with self.assertRaisesRegex(ValueError, 'remaining firewall rules'):
+                ms.down()
+            self.assertTrue((ms.RUN/'state.json').is_file())
+            ms.down()
+            self.assertFalse((ms.RUN/'state.json').exists())
+            self.assertTrue(all(call.args[0][5] == '-X' for call in cmd.call_args_list))
+
+    def test_conflicting_or_duplicate_rule_never_triggers_a_write(self):
+        for rules in [self.line+'\n'+self.line, self.line.replace('br0', 'br10'),
+                      '20603: from all lookup main', '20: from all lookup 20603']:
+            with self.subTest(rules=rules), patch.object(ms, 'read', return_value=rules), \
+                    patch.object(ms, 'command') as cmd, self.assertRaisesRegex(ValueError, 'Conflicting'):
+                try:
+                    ms.restore_policies(self.cfg)
+                finally:
+                    cmd.assert_not_called()
+
+    def test_aborted_changes_do_not_recreate_removed_or_foreign_state(self):
+        with patch.object(ms, 'read', return_value=''), patch.object(ms, 'command') as cmd:
+            with patch.object(ms, 'verify_network', side_effect=ValueError('bridge changed')):
+                with self.assertRaisesRegex(ValueError, 'bridge changed'):
+                    ms.restore_policies(self.cfg)
+            self.state[ms.VOICE]['policies'] = 0
+            ms.save(self.state)
+            with self.assertRaisesRegex(ValueError, 'Incomplete'):
+                ms.restore_policies(self.cfg)
+            (ms.RUN/'state.json').unlink()
+            self.assertFalse(ms.restore_policies(self.cfg))
+            cmd.assert_not_called()
+
+    def test_fallback_checks_rules_and_retries_transient_errors(self):
+        child = Mock()
+        child.poll.side_effect = [None, None, 2]
+        with patch.object(ms.time, 'sleep') as sleep, patch.object(ms, 'restore_policies',
+                side_effect=[OSError('busy'), True]) as restore, redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(ValueError, 'unexpectedly'):
+                ms.watch(self.cfg, [child], None)
+            self.assertEqual([x.args[0] for x in sleep.call_args_list], [10, 10])
+            self.assertEqual(restore.call_count, 2)
+
+    def test_notification_burst_reconciles_once_and_closes_socket(self):
+        child, listener = Mock(), Mock()
+        child.poll.side_effect = [None, None, 1]
+        listener.recv.side_effect = [b'delete', b'delete', BlockingIOError()]
+        with patch.object(ms.select, 'select', side_effect=[([listener], [], []), ([], [], [])]), \
+                patch.object(ms, 'restore_policies') as restore, patch.object(ms.time, 'sleep'):
+            with self.assertRaisesRegex(ValueError, 'unexpectedly'):
+                ms.watch(self.cfg, [child], listener)
+        restore.assert_called_once_with(self.cfg)
+        listener.close.assert_called_once()
+
+    def test_missing_policy_during_check_waits_for_owner_without_writing(self):
+        with patch.object(ms, 'settings', return_value=('active',self.cfg)), \
+                patch.object(ms,'CONFIG',ms.RUN/'state.json'), patch.object(ms.time,'sleep'), \
+                patch.object(ms,'verify_live',side_effect=[ms.MissingPolicies(),None]) as live, \
+                patch.object(ms,'command') as cmd:
+            ms.main(['check'])
+            self.assertEqual(live.call_count,2)
+            cmd.assert_not_called()
+
+    def test_lookups_check_effective_routes_and_each_lan_in_a_single_batch(self):
+        cfg=deepcopy(self.cfg)
+        cfg['voice']['lans']['br8']='192.168.8.2/30'
+        with patch.object(ms.sp, 'run',return_value=Mock(returncode=0,
+                stdout='x dev wan-msphone table 20603\ny dev wan-msphone table 20603\n')) as run:
+            ms.verify_paths(cfg)
+            run.assert_called_once()
+            batch=run.call_args.kwargs['input']
+            self.assertIn('10.31.255.134 from 192.168.8.1 iif br8',batch)
+            self.assertIn('10.31.255.134 from 10.73.0.2 iif br0',batch)
+            run.return_value.stdout='x dev wan-msphone table 20603\ny dev eth4.6 table main\n'
+            with self.assertRaisesRegex(ValueError,'br8'):
+                ms.verify_paths(cfg)
+            run.return_value.stdout=''
+            with self.assertRaisesRegex(ValueError,'routing decisions'):
+                ms.verify_paths(cfg)
+
+    def test_firewall_respects_native_denies_and_contains_provider_fallback(self):
+        for dev, service in ms.devices(SETTINGS).items():
+            rules=list(ms.forwarding(dev,service,'test'))
+            self.assertFalse(any('ACCEPT' in rule for rule in rules))
+            guards=[rule for rule in rules if '!' in rule]
+            self.assertEqual(len(guards),len(ms.RANGES[dev]))
+            for guard in guards:
+                self.assertIn(dev, guard)
+                self.assertEqual(guard[-1], 'DROP')
+                self.assertEqual(guard[guard.index('-i')+1], next(iter(service['lans'])))
+            self.assertTrue(any('ACCEPT' in rule for rule in ms.forwarding(dev,service,'test',legacy=True)))
+
+    def test_same_marker_count_does_not_hide_changed_order_or_target(self):
+        dev=ms.VOICE
+        service=self.cfg['voice']
+        mark='ucgf-movistar-3-0011223344556677'
+        rules=list(ms.forwarding(dev, service, mark))
+        item=dict(service=service, marker=mark, firewall=len(rules))
+        def render():
+            groups={}
+            for cmd in rules:
+                if cmd[5]=='-N':
+                    continue
+                group=groups.setdefault((cmd[4],cmd[6]),[])
+                group.insert(0 if cmd[5]=='-I' else len(group),'-A '+' '.join(cmd[6:]))
+            return [line for (table,_),group in groups.items() for line in ['*'+table,*group]]
+        saved=render()
+        ms.verify_firewall(dev,item,saved)
+        altered=[s.replace('-j RETURN','-j ACCEPT') for s in saved]
+        gate=ms.chains(dev,mark)['FORWARD']
+        flip=saved.copy()
+        idx=[i for i,line in enumerate(flip) if line.startswith('-A '+gate+' ')]
+        flip[idx[0]],flip[idx[-1]]=flip[idx[-1]],flip[idx[0]]
+        for damaged in (altered, flip, saved+['-A '+gate+' -j RETURN']):
+            with self.assertRaisesRegex(ValueError,'Firewall rules changed'):
+                ms.verify_firewall(dev,item,damaged)

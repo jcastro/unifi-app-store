@@ -9,7 +9,17 @@ Independent implementation for Movistar Spain, informed by [Heriberto (@ghosthvj
 1. Open [the installer](installation.md) and choose **Movistar Triple VLAN**. You can install it on its own.
 2. Select **TV only**, **Phone only** or **TV and phone**. Choose the physical Internet port if prompted.
 3. Enter the TV details if needed and select the LANs for each service. Choose **Continue → Install**.
-4. Check live TV, replay, incoming and outgoing calls, audio in both directions and Internet access. **Check network setup** checks local rules and addresses only.
+4. Check live TV, replay, incoming and outgoing calls, audio in both directions and Internet access. **Check network setup** checks local rules, addresses and sample routes. It cannot verify your provider's service.
+
+## Test a routing refresh
+
+1. If Movistar is already installed, rerun the [installer](installation.md) and choose **Updates → Update and keep selected apps and data**. Keep local access. TV or phone may briefly disconnect during the update.
+2. Open **unifistore → Movistar Triple VLAN → Check network setup**. Test the services you use.
+3. If you have WireGuard, wait for a peer to reconnect or reconnect a spare peer. Keep your management connection active. Repeat the checks immediately and after five minutes. Check live TV, replay, calls in both directions and Internet access.
+
+Version 1.7.3 watches for lost IPv4 routing rules and checks every ten seconds if notifications are unavailable. It restores only missing entries after checking the VLANs, addresses, routes and firewall. A conflicting priority, changed LAN or damaged firewall needs attention. Check the reported conflict before using Repair.
+
+UniFi firewall restrictions still apply. A local check can pass while a firewall policy blocks a device. Check the selected LAN and any VPN routing policies if traffic fails. The app blocks traffic from that LAN to the provider ranges if it would leave through the wrong interface.
 
 ## Change or remove settings
 
@@ -48,6 +58,8 @@ If a service stops, the existing recovery schedule checks it again. If cleanup r
 An isolated ARM64 Linux guest used two virtual Ethernet ports connected only to each other. The provider endpoint, LAN clients and UniFi model and version responses were simulated. The kernel, VLANs, bridges, firewall, policy routes, systemd, igmpproxy and BusyBox DHCP were real.
 
 - TV alone, phone alone and both together passed. Multicast reached the decoder network only. A SIP OPTIONS request and response crossed NAT.
+- The lab reproduced [the routing loss reported by Heriberto](https://github.com/jcastro/unifi-app-store/issues/7) by deleting one to six rules at a time. All 24 rounds recovered without a service restart. Both iptables backends passed the routing and cleanup checks. An existing deny still blocked traffic.
+- An upgrade from 1.7.2 with all six rules missing restored the routes. Upgrade and rollback kept the saved settings identical. A separate test removed a firewall rule and verified that the recovery task restored it.
 - With `/run` mounted `noexec`, the lab reproduced [the phone setup failure](https://github.com/jcastro/unifi-app-store/issues/5) and verified [Heriberto's fix](https://github.com/jcastro/unifi-app-store/pull/6), including service restart and removal. The updated handler also passed DHCP renewal tests.
 - TV and phone stayed active through DHCP renewals beyond the old five-minute limit. Both returned after a virtual gateway reboot.
 - The gateway menu applied, cleared and reconfigured the services. After **Remove configuration**, a second reboot left both services off and the app available.

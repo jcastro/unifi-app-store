@@ -89,7 +89,7 @@ class SafeRelease(unittest.TestCase):
         self.assertFalse(up.menu_only(self.old,self.new))
     def test_catalog_upgrade_keeps_unchanged_vendor_services_running(self):
         for before, after, expected in (('1.6.1','1.7.0',True), ('1.7.0','1.7.1',True),
-                                        ('1.7.1','1.7.2',True),
+                                        ('1.7.1','1.7.2',True), ('1.7.2','1.7.3',True),
                                         ('1.5.4','1.7.0',False), ('1.7.0','1.8.0',False),
                                         ('1.7.0','1.6.1',False)):
             for root, number in ((self.old,before),(self.new,after)):

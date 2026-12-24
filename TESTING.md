@@ -44,6 +44,8 @@ On Network 11.1.65, a local build running StopLiga 0.1.1 completed a live feed s
 
 [Lab coverage](docs/movistar.md#lab-coverage) includes TV, phone, combined setup, reconfiguration, removal and recovery. Real Movistar service and gateway firmware changes still need field validation.
 
+Linux ARM64 CI creates an isolated network with a pre-existing firewall policy. It removes the TV routing rules, checks recovery twice for duplicates, adds a conflicting higher-priority route and compares the network with its original state after removal. See [the field test](docs/movistar.md#test-a-routing-refresh) for the WireGuard case.
+
 [Heriberto tested detection on a UCG Fiber](https://github.com/jcastro/unifi-app-store/issues/3) using PPPoE on a switch port. Offline tests cover direct and switch ports, multiple candidates, inactive VLANs, bridges and bonds.
 
 ## Local checks
@@ -54,7 +56,7 @@ Use Python 3.9 or later. Before tagging a release, run the Mac tests locally.
 bash ci/check-mac.sh
 ```
 
-This tests a temporary copy of the last commit. Uncommitted edits are excluded. To check a published version, pass its tag, for example `bash ci/check-mac.sh v1.7.2`. The command does not push code or contact a gateway.
+This tests a temporary copy of the last commit. Uncommitted edits are excluded. To check a published version, pass its tag, for example `bash ci/check-mac.sh v1.7.3`. The command does not push code or contact a gateway.
 
 For the full set of packaging checks, use a clean checkout.
 

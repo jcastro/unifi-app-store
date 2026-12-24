@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.7.3](https://github.com/jcastro/unifi-app-store/releases/tag/v1.7.3) · 2026-12-24
+
+**Movistar Triple VLAN 0.2.3 · recover TV and phone routes after a UniFi refresh**
+
+- **Routing.** When UniFi removes the app's routing rules, Movistar now restores missing entries without restarting the proxy or phone DHCP client. Thanks to [Heriberto (@ghosthvj)](https://github.com/ghosthvj) for [reporting the WireGuard case](https://github.com/jcastro/unifi-app-store/issues/7) and [contributing the recovery logic](https://github.com/jcastro/unifi-app-store/pull/8).
+- **Firewall.** Existing UniFi restrictions still apply. New guards block traffic from selected LANs to provider destinations if it would leave through the wrong interface. Cleanup preserves unrelated rules.
+- **Diagnostics.** Check network setup verifies rule order and samples the actual routing decision for every selected LAN and provider range. It reports conflicting policies instead of overwriting them.
+- **Update and test.** Rerun the [installer](https://github.com/jcastro/unifi-app-store/blob/v1.7.3/README.md#quick-start) and choose **Updates → Update and keep selected apps and data**. TV and phone may briefly disconnect. Movistar remains experimental. [Field test steps](https://github.com/jcastro/unifi-app-store/blob/v1.7.3/docs/movistar.md#test-a-routing-refresh).
+
 ## [1.7.2](https://github.com/jcastro/unifi-app-store/releases/tag/v1.7.2) · 2026-12-24
 
 **Movistar phone setup on UniFi OS and fewer writes during updates**

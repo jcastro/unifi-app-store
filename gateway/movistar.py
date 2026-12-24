@@ -13,6 +13,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
+import shlex
 import shutil
 import socket
 import subprocess as sp
@@ -367,34 +369,115 @@ def lease_pair(env):
     return pair(env['ip']+'/'+mask, hops.pop())
 
 
-def forwarding(dev, service, marker):
-    """Constrain both directions, including multicast, to this VLAN and these LANs."""
-    def rule(table, chain, args, action):
-        spec = IPT + ['-t', table, '-I', chain] + args + ['-m', 'comment', '--comment', marker, '-j'] + action
-        return spec
-    # Insertion at the head means scoped allows run before these guards.
-    for chain, flag in [('INPUT', '-i'), ('FORWARD', '-i'), ('FORWARD', '-o')]:
-        yield rule('filter', chain, [flag, dev], ['DROP'])
+def flows(dev, service):
+    """Match only the provider service and explicitly selected LANs."""
     if dev == VOICE:
-        yield rule('filter', 'INPUT', ['-i', dev, '-p', 'udp', '--sport', '67', '--dport', '68'], ['ACCEPT'])
+        yield ('filter', 'INPUT', ['-i', dev, '-p', 'udp', '--sport', '67', '--dport', '68'], ['ACCEPT'])
     else:
-        yield rule('filter', 'INPUT', ['-i', dev, '-p', 'igmp', '-d', '224.0.0.0/4'], ['ACCEPT'])
+        yield ('filter', 'INPUT', ['-i', dev, '-p', 'igmp', '-d', '224.0.0.0/4'], ['ACCEPT'])
     for name, addr in service['lans'].items():
         net = str(ip.IPv4Interface(addr).network)
         if dev == TV:
-            yield rule('filter', 'INPUT', ['-i', name, '-s', net, '-p', 'igmp', '-d', '224.0.0.0/4'], ['ACCEPT'])
+            yield ('filter', 'INPUT', ['-i', name, '-s', net, '-p', 'igmp', '-d', '224.0.0.0/4'], ['ACCEPT'])
         else:
-            yield rule('raw', 'PREROUTING', ['-i', name, '-s', net, '-d', '10.31.255.134',
+            yield ('raw', 'PREROUTING', ['-i', name, '-s', net, '-d', '10.31.255.134',
                                             '-p', 'udp', '--dport', '5070'], ['CT', '--helper', 'sip'])
         for dst in RANGES[dev]:
             outgoing = ['-s', net, '-d', dst, '-o', dev]
             incoming = ['-i', dev, '-s', dst, '-o', name]
-            yield rule('nat', 'POSTROUTING', outgoing, ['MASQUERADE'])
-            yield rule('filter', 'FORWARD', ['-i', name]+outgoing, ['ACCEPT'])
-            yield rule('filter', 'FORWARD', incoming+['-d', net, '-m', 'conntrack',
+            yield ('nat', 'POSTROUTING', outgoing, ['MASQUERADE'])
+            yield ('filter', 'FORWARD', ['-i', name]+outgoing, ['ACCEPT'])
+            yield ('filter', 'FORWARD', incoming+['-d', net, '-m', 'conntrack',
                                                       '--ctstate', 'ESTABLISHED,RELATED'], ['ACCEPT'])
             if dev == TV:
-                yield rule('filter', 'FORWARD', incoming+['-p', 'udp', '-d', '224.0.0.0/4'], ['ACCEPT'])
+                yield ('filter', 'FORWARD', incoming+['-p', 'udp', '-d', '224.0.0.0/4'], ['ACCEPT'])
+
+def chains(dev, marker):
+    suffix = marker.rsplit('-', 1)[-1]
+    return {chain: f'UAS{TAGS[dev]}{chain[0]}_{suffix}' for chain in ('INPUT', 'FORWARD')}
+
+
+def forwarding(dev, service, marker, *, legacy=False):
+    """Keep 1.7.2 cleanup reproducible, including its partially installed prefixes."""
+    def rule(table, chain, args, action, op='-I'):
+        return IPT + ['-t', table, op, chain] + args + ['-m', 'comment', '--comment', marker, '-j'] + action
+    hooks = [('INPUT', '-i'), ('FORWARD', '-i'), ('FORWARD', '-o')]
+    if legacy:
+        for chain, flag in hooks:
+            yield rule('filter', chain, [flag, dev], ['DROP'])
+        for entry in flows(dev, service):
+            yield rule(*entry)
+        return
+    # A RETURN only passes our guard. UniFi still decides whether to permit
+    # the packet. Never grant a blanket exception at the top of a native chain.
+    gates = chains(dev, marker)
+    for name in gates.values():
+        yield IPT + ['-t', 'filter', '-N', name]
+    for table, chain, args, action in flows(dev, service):
+        if table != 'filter':
+            yield rule(table, chain, args, action)
+        elif dev in args:
+            yield rule(table, gates[chain], args, ['RETURN'], '-A')
+    for name in gates.values():
+        yield rule('filter', name, [], ['DROP'], '-A')
+    for chain, flag in hooks:
+        yield rule('filter', chain, [flag, dev], [gates[chain]])
+    # A missing rule or expired lease can select the Internet default. Keep
+    # these private destinations inside the guard even on that wrong path.
+    for name, addr in service['lans'].items():
+        source = str(ip.IPv4Interface(addr).network)
+        for dst in RANGES[dev]:
+            yield rule('filter', 'FORWARD', ['-i', name, '-s', source, '-d', dst, '!', '-o', dev], ['DROP'])
+
+
+def firewall_key(table, spec):
+    """Normalize the field order and implicit modules used by iptables-save."""
+    chain, *tokens = spec
+    if '!' in tokens:
+        index = tokens.index('!')
+        require(tokens[index:index+2] == ['!', '-o'], 'Unexpected Movistar firewall negation')
+        tokens[index:index+2] = ['!-o']
+    key = []
+    for option, value in zip(tokens[::2], tokens[1::2]):
+        if option == '-m' and value in ('udp', 'tcp'):
+            continue
+        if option in ('-s', '-d'):
+            value = str(ip.IPv4Network(value, strict=False))
+        elif option == '--ctstate':
+            value = ','.join(sorted(value.split(',')))
+        elif option == '-p' and value == '2':
+            value = 'igmp'
+        key.append((option, value))
+    require(len(tokens) % 2 == 0, 'Unexpected Movistar firewall arguments')
+    return table, chain, tuple(sorted(key))
+
+
+def verify_firewall(dev, item, lines):
+    marker = item['marker']
+    gates = set(chains(dev, marker).values())
+    expected = list(forwarding(dev, item['service'], marker))
+    error = f'Firewall rules changed for {dev}'
+    require(item['firewall'] == len(expected), error)
+    wanted, actual = {}, {}
+    for args in expected:
+        if args[5] == '-N':
+            continue
+        key = firewall_key(args[4], args[6:])
+        group = wanted.setdefault(key[:2], [])
+        if args[5] == '-I':
+            group.insert(0, key)
+        else:
+            group.append(key)
+    table = ''
+    for line in lines:
+        if line.startswith('*'):
+            table = line[1:]
+        elif line.startswith('-A ') and (marker in line or any(name in line for name in gates)):
+            spec = shlex.split(line)
+            require(marker in spec, error)
+            key = firewall_key(table, spec[1:])
+            actual.setdefault(key[:2], []).append(key)
+    require(actual == wanted, error)
 
 
 def policies(dev, service):
@@ -453,7 +536,7 @@ def create(dev, config, state):
     parent = config['parent']
     marker = MARK+str(TAGS[dev])+'-'+secrets.token_hex(8)
     record = state[dev] = dict(parent=parent, marker=marker, service=config['tv' if dev == TV else 'voice'],
-                               firewall=0, policies=0)
+                               firewall=0, policies=0, gates=True)
     save(state)
     command(['ip', 'link', 'add', 'link', parent, 'name', dev, 'type', 'vlan', 'id', str(TAGS[dev])])
     require(owner(dev, record, created=True), 'Cannot verify the new VLAN')
@@ -462,7 +545,14 @@ def create(dev, config, state):
         for args in entries:
             record[key] += 1
             save(state)
-            command(args)
+            try:
+                command(args)
+            except sp.CalledProcessError:
+                # A failed creation never owns a same-named foreign chain.
+                if args[5] == '-N':
+                    record[key] -= 1
+                    save(state)
+                raise
     # Only these two new interfaces are IPv4-only. Ignore IPv6 router advertisements.
     ipv6 = Path('/proc/sys/net/ipv6/conf') / dev / 'disable_ipv6'
     if ipv6.is_file():
@@ -502,18 +592,40 @@ def down():
             except (ValueError, OSError, sp.SubprocessError) as exc:
                 errors.append(str(exc))
                 continue
-            for args in reversed(list(policies(dev, service))[:record['policies']]):
+            owned = list(policies(dev, service))[:record['policies']]
+            if record.get('gates') and owned:
+                # Deleting by a subset of selectors can match a replacement
+                # with an extra mark. Skip entries that are no longer ours.
+                try:
+                    live = {tuple(line.split()) for line in read('ip', '-4', 'rule').splitlines()}
+                    owned = [spec for spec in owned if rule_key(dev, spec) in live]
+                except (OSError, sp.SubprocessError) as exc:
+                    errors.append(str(exc))
+                    owned = []
+            for args in reversed(owned):
                 args[3] = 'del'
                 try:
                     result = command(args, check=False)
                     require(not result.returncode or 'No such' in result.stderr, 'Check routing policy '+TABLE[dev])
                 except (ValueError, OSError, sp.SubprocessError) as exc:
                     errors.append(str(exc))
-            for args in reversed(list(forwarding(dev, service, record['marker']))[:record['firewall']]):
-                args[5] = '-D'
+            specs = forwarding(dev, service, record['marker'], legacy=not record.get('gates'))
+            for args in reversed(list(specs)[:record['firewall']]):
+                args[5] = '-X' if args[5] == '-N' else '-D'
                 try:
                     result = command(args, check=False)
-                    require(not result.returncode or 'Bad rule' in result.stderr, 'Check firewall rule '+record['marker'])
+                    if result.returncode:
+                        absent = ('Bad rule' in result.stderr or 'No chain/target/match' in result.stderr
+                                  or 'does not exist' in result.stderr or 'No such file' in result.stderr)
+                        require(absent, 'Check firewall rule '+record['marker'])
+                except (ValueError, OSError, sp.SubprocessError) as exc:
+                    errors.append(str(exc))
+            if record.get('gates') and record['firewall'] and failures == len(errors):
+                # A changed rule can look absent when deleted by its original
+                # arguments. Keep the journal rather than deleting by comment.
+                try:
+                    require(record['marker'] not in read('iptables-save'),
+                            'Check remaining firewall rules for '+dev)
                 except (ValueError, OSError, sp.SubprocessError) as exc:
                     errors.append(str(exc))
             if failures == len(errors):
@@ -551,20 +663,102 @@ def rule_key(dev, spec):
     return (TABLE[dev]+':', 'from', spec[9], 'to', spec[11], 'iif', spec[7], 'lookup', TABLE[dev])
 
 
-def restore_policies():
-    """UniFi reapplies its routing on network events and drops unknown rules."""
+class MissingPolicies(ValueError):
+    pass
+
+
+def missing_policies(state, lines):
+    """Match complete selectors once. Never write into a reused priority or lookup table."""
+    slots = {TABLE[dev] for dev in state}
+    expected = {}
+    for dev, item in state.items():
+        specs = list(policies(dev, item['service']))
+        require(len(specs) == item['policies'], 'Incomplete Movistar policy journal')
+        for spec in specs:
+            expected[rule_key(dev, spec)] = spec
+    for line in lines:
+        tokens = tuple(line.split())
+        if not tokens:
+            continue
+        if tokens in expected:
+            del expected[tokens]
+            continue
+        require(tokens[0].rstrip(':') not in slots and
+                not any(a in ('lookup', 'table') and b in slots for a, b in zip(tokens, tokens[1:])),
+                'Conflicting or duplicate Movistar policy. Check UniFi routing')
+    return list(expected.values())
+
+
+def restore_policies(config):
+    """Repair only a running, intact installation after a routing refresh."""
     with locked():
         path = RUN/'state.json'
         if not path.exists():
             return False
-        present = {tuple(line.split()) for line in read('ip', '-4', 'rule').splitlines()}
-        restored = False
-        for dev, item in json.loads(path.read_text()).items():
-            for spec in list(policies(dev, item['service']))[:item['policies']]:
-                if rule_key(dev, spec) not in present:
-                    command(spec)
-                    restored = True
-        return restored
+        state = json.loads(path.read_text())
+        require(set(state) == set(devices(config)), 'Service selection changed')
+        missing = missing_policies(state, read('ip', '-4', 'rule').splitlines())
+        if not missing:
+            return False
+        verify_network(config, state)
+        for spec in missing:
+            command(spec)
+        require(not missing_policies(state, read('ip', '-4', 'rule').splitlines()),
+                'UniFi routing refresh still in progress')
+        return True
+
+
+def rule_listener():
+    """Subscribe only to Linux IPv4 policy events (RTMGRP_IPV4_RULE)."""
+    try:
+        listener = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+    except (AttributeError, OSError):
+        return None
+    try:
+        listener.bind((0, 0x80))
+        listener.setblocking(False)
+    except OSError:
+        listener.close()
+        return None
+    return listener
+
+
+def watch(config, children, listener):
+    """Coalesce bursts. A missed notification or unsupported kernel still gets a periodic check."""
+    retry = time.monotonic() + 60
+    warning = ''
+    try:
+        while True:
+            require(all(p.poll() is None for p in children), 'A Movistar service stopped unexpectedly')
+            if listener is None:
+                time.sleep(RECONCILE)
+            else:
+                try:
+                    if select.select([listener], [], [], 2)[0]:
+                        time.sleep(0.15)
+                        for _ in range(64):
+                            try:
+                                listener.recv(65536)
+                            except BlockingIOError:
+                                break
+                    elif time.monotonic() < retry:
+                        continue
+                except OSError:
+                    listener.close()
+                    listener = None
+            try:
+                restore_policies(config)
+                warning = ''
+            except (OSError, ValueError, KeyError, sp.SubprocessError) as exc:
+                # A lease may be changing. Let the independent recovery timer
+                # handle structural problems without tearing down live TV here.
+                if str(exc) != warning:
+                    print('Movistar ·', exc, flush=True)
+                warning = str(exc)
+            retry = time.monotonic() + (RECONCILE if warning else 60)
+    finally:
+        if listener is not None:
+            listener.close()
 
 
 def external_rules(lines):
@@ -583,34 +777,63 @@ def external_rules(lines):
             yield line
 
 
+def verify_network(config, state):
+    """Require the original VLANs, bridges, filters and next hops before restoring policy."""
+    require(set(state) == set(devices(config)), 'Service selection changed')
+    require(not (RUN/'lease-error').exists(), 'Check voice DHCP')
+    fw = read('iptables-save').splitlines()
+    table = routes()
+    addresses = {r['ifname']: [f"{a['local']}/{a['prefixlen']}" for a in r.get('addr_info', ())]
+                 for r in json.loads(read('ip', '-j', '-4', 'addr', 'show'))}
+    for dev, service in devices(config).items():
+        record = state[dev]
+        require(record['service'] == service and record['parent'] == config['parent'] and owner(dev, record),
+                f'Check VLAN {TAGS[dev]} and its settings')
+        require(all(addr in addresses.get(lan, ()) for lan, addr in service['lans'].items()),
+                'A selected LAN changed')
+        lease_data = record.get('lease')
+        require(lease_data and lease_data[0] in addresses.get(dev, ()), f'No valid address on {dev}')
+        verify_firewall(dev, record, fw)
+        actual = [(row.get('dev'), row.get('dst'), row.get('gateway'))
+                  for row in table if str(row.get('table')) == TABLE[dev]]
+        require(len(actual) == len(RANGES[dev]) and
+                set(actual) == {(dev, dst, lease_data[1]) for dst in RANGES[dev]},
+                f'Provider routes changed for {dev}')
+
+
+def verify_paths(config):
+    """Ask the kernel which interface would carry each sample. No packets are sent."""
+    batch = []
+    expected = []
+    for dev, service in devices(config).items():
+        for lan, cidr in service['lans'].items():
+            host = ip.IPv4Interface(cidr)
+            source = next(addr for addr in host.network.hosts() if addr != host.ip)
+            for dst in RANGES[dev]:
+                target = {'10.31.0.0/16': '10.31.255.134', '172.26.23.0/27': '172.26.23.3'}.get(dst)
+                target = target or str(ip.IPv4Network(dst)[1])
+                batch.append(f'route get {target} from {source} iif {lan}\n')
+                expected.append((dev, lan, dst))
+    result = sp.run(['ip', '-4', '-o', '-batch', '-'], input=''.join(batch), text=True,
+                    stdout=sp.PIPE, stderr=sp.PIPE, timeout=8)
+    lines = result.stdout.splitlines()
+    require(result.returncode == 0 and len(lines) == len(expected), 'Unable to verify Movistar routing decisions')
+    for line, (dev, lan, dst) in zip(lines, expected):
+        words = line.split()
+        require(('dev', dev) in zip(words, words[1:]),
+                f'Another policy directs {lan} traffic for {dst} away from VLAN {TAGS[dev]}')
+
+
 def verify_live(config):
     """Check selected networks, ownership, DHCP and the installed routing and firewall rules."""
     with locked():
         journal = RUN/'state.json'
         require(journal.is_file(), 'Movistar is not running. Reapply settings or use Repair')
         state = json.loads(journal.read_text())
-        require(set(state) == set(devices(config)), 'Service selection changed')
-        fw = read('iptables-save').splitlines()
-        rules = read('ip', '-4', 'rule').splitlines()
-        table = routes()
-        addresses = {r['ifname']: [f"{a['local']}/{a['prefixlen']}" for a in r.get('addr_info', ())]
-                     for r in json.loads(read('ip', '-j', '-4', 'addr', 'show'))}
-        for dev, service in devices(config).items():
-            record = state[dev]
-            require(record['service'] == service and record['parent'] == config['parent'] and owner(dev, record),
-                    f'Check VLAN {TAGS[dev]} and its settings')
-            require(all(addr in addresses.get(lan, ()) for lan, addr in service['lans'].items()),
-                    'A selected LAN changed')
-            lease_data = record.get('lease')
-            require(lease_data and lease_data[0] in addresses.get(dev, ()), f'No valid address on {dev}')
-            require(sum(record['marker'] in line for line in fw) == record['firewall'],
-                    f'Firewall rules changed for {dev}')
-            require(all(any(row.get('dev') == dev and str(row.get('table')) == TABLE[dev] and
-                        row.get('dst') == dst and row.get('gateway') == lease_data[1] for row in table)
-                        for dst in RANGES[dev]), f'Provider routes changed for {dev}')
-        require(len(rules)-len(list(external_rules(rules))) == sum(r['policies'] for r in state.values()),
-                'Routing policies changed')
-        require(not (RUN/'lease-error').exists(), 'Check voice DHCP')
+        verify_network(config, state)
+        if missing_policies(state, read('ip', '-4', 'rule').splitlines()):
+            raise MissingPolicies('Routing policies changed')
+        verify_paths(config)
 
 
 def ready(message):
@@ -620,7 +843,7 @@ def ready(message):
 
 
 def serve():
-    """Remain idle after startup. systemd stops the whole group before ExecStopPost."""
+    """Supervise the proxy, DHCP and routing. systemd stops them before cleanup."""
     mode, config = settings(CONFIG.read_bytes())
     require(not (RUN/'state.json').exists(), 'Previous cleanup incomplete. Review the service journal')
     if mode != 'active':
@@ -639,12 +862,19 @@ def serve():
         if 'voice' not in config or json.loads((RUN/'state.json').read_text())[VOICE].get('lease'):
             break
         require(time.monotonic() < deadline, 'No valid phone lease')
-    verify_live(config)
-    ready('Movistar network configuration applied')
-    while True:
-        time.sleep(RECONCILE)
-        require(all(p.poll() is None for p in children), 'A Movistar service stopped unexpectedly')
-        restore_policies()
+    listener = rule_listener()
+    try:
+        try:
+            verify_live(config)
+        except MissingPolicies:
+            restore_policies(config)
+            verify_live(config)
+        ready('Movistar network configuration applied')
+    except BaseException:
+        if listener is not None:
+            listener.close()
+        raise
+    watch(config, children, listener)
 
 
 def main(args):
@@ -676,7 +906,19 @@ def main(args):
     elif args == ['check']:
         mode, config = settings(CONFIG.read_bytes())
         if mode == 'active':
-            verify_live(config)
+            try:
+                verify_live(config)
+            except MissingPolicies:
+                # A manual check or the recovery timer may race a UniFi bulk delete.
+                # Give the owner a chance to finish without mutating from check.
+                for delay in (0.4, 0.6, 2, 3, 5):
+                    time.sleep(delay)
+                    try:
+                        verify_live(config)
+                        break
+                    except MissingPolicies:
+                        if delay == 5:
+                            raise
         elif mode == 'saved':
             check(config, inventory())
         else:

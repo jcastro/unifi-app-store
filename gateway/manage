@@ -1794,7 +1794,7 @@ case "${1:-}" in
         if [[ $1 == movistar-info ]]; then "${ms[@]}" info; exit; fi
         if [[ $1 == movistar-check ]]; then
             "${ms[@]}" check
-            log 'Movistar checks passed. No changes made.'
+            log 'Local rules and routing checks passed. Test TV and calls from the selected networks.'
             exit
         fi
         check_unit_files ucgf-app-movistar.service
