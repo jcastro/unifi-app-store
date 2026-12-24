@@ -38,6 +38,7 @@ PRIVATE = tuple(map(ip.IPv4Network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0
 PROXIES = ('improxy', 'igmpproxy')
 MARK = 'ucgf-movistar-'
 IPT = ['iptables', '-w', '3']
+RECONCILE = 10
 NET = Path('/sys/class/net')
 PORT = re.compile(r'(?:eth|en|sfp)[A-Za-z0-9_-]{1,12}')
 
@@ -546,6 +547,26 @@ def start_programs(plan):
         yield plan['dhcp']+['-f', '-R', '-i', VOICE, '-s', str(LEASE), '-O', 'staticroutes']
 
 
+def rule_key(dev, spec):
+    return (TABLE[dev]+':', 'from', spec[9], 'to', spec[11], 'iif', spec[7], 'lookup', TABLE[dev])
+
+
+def restore_policies():
+    """UniFi reapplies its routing on network events and drops unknown rules."""
+    with locked():
+        path = RUN/'state.json'
+        if not path.exists():
+            return False
+        present = {tuple(line.split()) for line in read('ip', '-4', 'rule').splitlines()}
+        restored = False
+        for dev, item in json.loads(path.read_text()).items():
+            for spec in list(policies(dev, item['service']))[:item['policies']]:
+                if rule_key(dev, spec) not in present:
+                    command(spec)
+                    restored = True
+        return restored
+
+
 def external_rules(lines):
     """Ignore only exact policies in our journal when comparing UniFi connectivity."""
     path = RUN/'state.json'
@@ -553,7 +574,7 @@ def external_rules(lines):
     if path.exists():
         for dev, item in json.loads(path.read_text()).items():
             for spec in list(policies(dev, item['service']))[:item['policies']]:
-                own.add((TABLE[dev]+':', 'from', spec[9], 'to', spec[11], 'iif', spec[7], 'lookup', TABLE[dev]))
+                own.add(rule_key(dev, spec))
     for line in lines:
         tokens = tuple(line.split())
         if tokens in own:
@@ -620,9 +641,10 @@ def serve():
         require(time.monotonic() < deadline, 'No valid phone lease')
     verify_live(config)
     ready('Movistar network configuration applied')
-    # No recurring Python polling. Exit if the proxy or DHCP client stops.
-    os.wait()
-    raise ValueError('A Movistar service stopped unexpectedly')
+    while True:
+        time.sleep(RECONCILE)
+        require(all(p.poll() is None for p in children), 'A Movistar service stopped unexpectedly')
+        restore_policies()
 
 
 def main(args):

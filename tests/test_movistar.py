@@ -421,17 +421,35 @@ class Lifecycle(unittest.TestCase):
         path=self.folder/'settings.json'
         path.write_text(json.dumps({'active':selected('tv')}))
         proc=Mock()
-        proc.poll.return_value=None
+        proc.poll.side_effect=[None,1]
         with patch.object(ms,'CONFIG',path),patch.object(ms,'inventory',return_value=STATE), \
                 patch.object(ms,'create'),patch.object(ms.sp,'Popen',return_value=proc), \
                 patch.object(ms,'verify_live') as check,patch.object(ms,'ready') as ready, \
-                patch.object(ms.os,'wait') as wait,patch.object(ms.time,'sleep') as sleep:
+                patch.object(ms,'restore_policies') as restore,patch.object(ms.time,'sleep') as sleep:
             with self.assertRaisesRegex(ValueError,'unexpectedly'):
                 ms.serve()
             check.assert_called_once_with(selected('tv'))
             ready.assert_called_once()
-            wait.assert_called_once()
-            sleep.assert_called_once()
+            restore.assert_not_called()
+            self.assertEqual([c.args[0] for c in sleep.call_args_list],[0.25, ms.RECONCILE])
+
+    def test_restore_policies_readds_rules_removed_by_unifi(self):
+        def lines(items):
+            return '\n'.join(' '.join(ms.rule_key(dev,spec)) for dev,spec in items)
+        state={}
+        for dev,service in ms.devices(SETTINGS).items():
+            state[dev]=dict(marker='marker',service=service,policies=len(list(ms.policies(dev,service))),firewall=0)
+        ms.save(state)
+        tv=list(ms.policies(ms.TV,SETTINGS['tv']))
+        voice=list(ms.policies(ms.VOICE,SETTINGS['voice']))
+        kept=lines([(ms.TV,s) for s in tv[1:]]+[(ms.VOICE,s) for s in voice])
+        with patch.object(ms,'read',return_value=kept),patch.object(ms,'command') as cmd:
+            self.assertTrue(ms.restore_policies())
+            cmd.assert_called_once_with(tv[0])
+        with patch.object(ms,'read',return_value=kept+'\n'+lines([(ms.TV,tv[0])])), \
+                patch.object(ms,'command') as cmd:
+            self.assertFalse(ms.restore_policies())
+            cmd.assert_not_called()
 
     def test_one_foreign_link_does_not_prevent_cleanup_of_the_other(self):
         ms.save({dev:dict(marker='marker',service=s,policies=0,firewall=0) for dev,s in ms.devices(SETTINGS).items()})
