@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from gateway import lan
 import ucg
@@ -425,6 +425,38 @@ class Refresh(unittest.TestCase):
         self.assertFalse(self.prepare('||old.example^\n'))
         self.assertFalse((self.root/'pending').exists())
 
+    def test_digest_handles_block_boundaries_and_mixed_rules(self):
+        long=b'x'*65535
+        data=(long+b'\n'+b'a\n'*32768+b'\n! comment\n# note\n[header]\n  rule  \r\n'
+              +b'z\n'+long+b'\n'+b'another')
+        self.old.write_bytes(data)
+        expected=long+b'\n'+b'a\n'*32768+b'rule\nz\n'+long+b'\nanother\n'
+        self.assertEqual(lan.list_digest(self.old),(hashlib.sha256(expected).hexdigest(),32773))
+        for invalid in (long+b'x\n',long+b'xx',b'rule\0',b'\t<html>',b'! comment\n\t\n'):
+            self.old.write_bytes(invalid)
+            with self.assertRaises(ValueError):lan.list_digest(self.old)
+        for bad in (b'\0',b' <bad>\r\n',long+b'xx\n'):
+            self.old.write_bytes(b'a\n'*32767+bad)
+            with self.assertRaises(ValueError):lan.list_digest(self.old)
+
+    def test_low_memory_after_download_discards_only_uncommitted_files(self):
+        now=lan.time.time()
+        stamp=now-86400+500
+        os.utime(self.old,(stamp,stamp))
+        def download(number,path,seconds):
+            path.write_text('||new.example^\n'*200)
+        with patch.object(lan,'pressure_ok',side_effect=[True,True,False]), \
+                patch.object(lan,'memory_capacity',return_value=(3000,1200,100,384)), \
+                patch.object(lan,'cache_weight',return_value=24*lan.MIB), \
+                patch.object(lan,'registry_download',side_effect=download), \
+                patch('shutil.disk_usage',return_value=Mock(free=512*lan.MIB)), \
+                patch.object(lan,'service_action') as service:
+            with self.assertRaisesRegex(ValueError,'Low memory'):lan.review_cache()
+            service.assert_not_called()
+        self.assertFalse((self.root/'next').exists())
+        self.assertFalse((self.root/'pending').exists())
+        self.assertIn('old',self.old.read_text())
+
     def test_success_and_retry_and_two_failures(self):
         for answers in ([True],[False,True],[False,False]):
             self.old.write_text('||old.example^\n'*200)
@@ -453,9 +485,10 @@ class Refresh(unittest.TestCase):
     def test_concurrent_user_edits_are_preserved(self):
         self.prepare()
         self.cfg.write_text(self.raw+'# operator change\n')
-        with patch.object(lan,'cache_exchange') as swap,patch.object(lan,'service_action'):
+        with patch.object(lan,'cache_exchange') as swap,patch.object(lan,'service_action') as service:
             with self.assertRaises(ValueError):self.activate()
             swap.assert_not_called()
+            service.assert_not_called()
         self.assertIn('operator change',self.cfg.read_text())
         self.assertIn('old',self.old.read_text())
 

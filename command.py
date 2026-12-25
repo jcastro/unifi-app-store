@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 
 REPO='jcastro/unifi-app-store'
-VERSION='1.7.5'
+VERSION='1.7.6'
 NAME='UniFi-App-Store-'+VERSION
 HOSTS={'release-assets.githubusercontent.com','objects.githubusercontent.com'}
 API='https://api.github.com/repos/'+REPO

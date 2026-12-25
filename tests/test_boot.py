@@ -125,6 +125,34 @@ class Snapshot(unittest.TestCase):
 
 
 class Recovery(unittest.TestCase):
+    def test_multipath_wan_and_ip_failures_never_qualify_as_lans(self):
+        source=(ucg.GATEWAY/'manage').read_text()
+        fake_ip=r'''
+ip() {
+    if [[ $1 == -4 ]]; then
+        if [[ " $* " == *' -o '* ]]; then
+            echo 'default proto static\ nexthop via 10.1.0.1 dev eth0 weight 1\ nexthop via 10.2.0.1 dev eth1 weight 2'
+        else
+            printf '%s\n' 'default proto static' '    nexthop via 10.1.0.1 dev eth0 weight 1' '    nexthop via 10.2.0.1 dev eth1 weight 2'
+        fi
+        [[ $FAIL != routes ]]
+    else
+        printf '%s\n' '1: eth0 inet 10.1.0.2/24' '2: eth1 inet 10.2.0.2/24' '3: br0 inet 10.3.0.1/24'
+        [[ $FAIL != addresses ]]
+    fi
+}
+'''
+        script=source.replace('D=/data/ucg-fiber\n','D=$2\nFAIL=$3\n'+fake_ip)
+        with tempfile.TemporaryDirectory() as tmp:
+            def invoke(mode):
+                return sp.run(['bash','-s','--','lan-records',tmp,mode],input=script,
+                              text=True,capture_output=True,timeout=10)
+            result=invoke('ok')
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(result.stdout,'br0 10.3.0.1/24\n')
+            for mode in ('routes','addresses'):
+                self.assertNotEqual(invoke(mode).returncode,0)
+
     def test_fast_lan_inventory_preserves_selection_and_wan_exclusions(self):
         source=(ucg.GATEWAY/'manage').read_text()
         with tempfile.TemporaryDirectory() as tmp:

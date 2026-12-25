@@ -82,10 +82,20 @@ class Stream:
 
     def fill(self):
         require(not self.done, 'Incomplete feed')
-        data = self.source.read(65536)
+        # A short read need not end a JSON value, or even a UTF-8 character.
+        # Coalesce fragments so we retry a partial decode once per block.
+        size = min(65536, MAX_BYTES - self.size + 1)
+        data = self.source.read(size)
+        if 0 < len(data) < size:
+            data = bytearray(data)
+            while len(data) < size:
+                more = self.source.read(size - len(data))
+                if not more:
+                    break
+                data.extend(more)
         self.size += len(data)
         require(self.size <= MAX_BYTES, 'Feed exceeds the size limit')
-        self.done = not data
+        self.done = len(data) < size
         self.text = self.text[self.pos:] + self.utf8.decode(data, final=self.done)
         self.pos = 0
 
@@ -303,7 +313,7 @@ def download(isp, cached=None, *, preview=False):
         response = conn.getresponse()
         now = int(time.time())
         if response.status == 304 and 'If-None-Match' in headers:
-            require(now - cached['updated'] <= MAX_AGE, 'Cached feed expired')
+            require(-300 <= now - cached['updated'] <= MAX_AGE, 'Cached feed expired or gateway clock is incorrect')
             return cached
         require(response.status == 200 and (response.length is None or response.length <= MAX_BYTES),
                 'Cannot retrieve the public feed')
@@ -972,7 +982,8 @@ ERRORS = (OSError, EOFError, zlib.error, http.client.HTTPException, ValueError, 
 
 def completed_check(feed, now):
     """Only coalesce a startup tick after the previous policy check finished."""
-    if not feed or not 0 <= now - feed['checked'] < STARTUP_GRACE:
+    if (not feed or not 0 <= now - feed['checked'] < STARTUP_GRACE
+            or not -300 <= now - feed['updated'] <= MAX_AGE):
         return False
     status = runtime_data('status.json')
     return (status is not None and 'warning' not in status and

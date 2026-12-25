@@ -39,6 +39,23 @@ def feed(rows, **kwargs):
 
 
 class Feed(unittest.TestCase):
+    def test_short_reads_do_not_decode_a_large_partial_record_repeatedly(self):
+        class Short(io.BytesIO):
+            def read(self,n):
+                return super().read(min(n,37))
+        value=dict(row(),description='é'*40000)
+        stream=sl.Stream(Short(json.dumps(value,ensure_ascii=False).encode()))
+        with patch.object(stream.decoder,'raw_decode',wraps=stream.decoder.raw_decode) as decode:
+            self.assertEqual(stream.value(),value)
+            self.assertLessEqual(decode.call_count,3)
+
+    def test_304_cannot_revalidate_expired_data_after_clock_change(self):
+        old={'etag':'"test"','updated':NOW}
+        with patch.object(sl.http.client,'HTTPSConnection') as conn, \
+                patch.object(sl.time,'time',side_effect=[NOW,NOW-301]):
+            conn.return_value.getresponse.return_value.status=304
+            with self.assertRaises(sl.Problem):sl.download('',old)
+
     def test_same_batch_does_not_share_per_address_changes(self):
         rows=[row(a) for a in HOSTS]
         # A newer observation changes only one of two identical reports.
@@ -404,6 +421,18 @@ class Policy(unittest.TestCase):
             sl.sync()
             self.assertEqual(sl.download.call_count, 2)
             self.assertFalse(self.api.rows[0]['enabled'])
+
+    def test_expiry_takes_priority_over_startup_grace(self):
+        self.enable()
+        self.payload['updated']=NOW-sl.MAX_AGE+1
+        with patch.object(sl.time,'time',return_value=NOW) as clock:
+            sl.sync(True)
+            self.assertTrue(self.api.rows[0]['enabled'])
+            clock.return_value=NOW+2
+            sl.download.side_effect=OSError('offline')
+            sl.sync()
+            self.assertFalse(self.api.rows[0]['enabled'])
+            self.assertEqual(sl.download.call_count,2)
 
     def test_interruption_after_fetch_cannot_skip_next_reconciliation(self):
         self.enable()

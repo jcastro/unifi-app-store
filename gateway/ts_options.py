@@ -237,9 +237,11 @@ def change(action,*args):
                 ts('set',*revert)
                 wait(old)
             except (ValueError,OSError,sp.SubprocessError):
-                try: ts('down')
+                try:
+                    ts('down')
+                    wait({'state':'Stopped'})
                 except (ValueError,OSError,sp.SubprocessError):
-                    raise ValueError('Rollback unconfirmed. Check the node manually.') from err
+                    raise ValueError('Rollback and pause unconfirmed. Check the node manually.') from err
                 raise ValueError('Rollback unconfirmed. Tailscale has been paused as a precaution.') from err
             raise ValueError('Changes unconfirmed. Previous settings restored.') from err
     print('Tailscale settings verified.')

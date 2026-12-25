@@ -550,6 +550,13 @@ class Ports(unittest.TestCase):
                     patch.object(ms, 'NET', net), patch.object(ms, 'read', side_effect=fake_read), \
                     patch.object(ms.shutil, 'which', return_value=None):
                 state = ms.inventory()
+                table=data[('ip', '-j', '-4', 'route', 'show', 'table', 'all')]
+                for destination in ('default','0.0.0.0/0'):
+                    table.append(dict(dst=destination,nexthops=[dict(dev='br0'),dict(dev='eth4.6')]))
+                    multi=ms.inventory()
+                    self.assertNotIn('br0',multi['lans'])
+                    self.assertEqual(multi['defaults'],['br0','eth4.6','ppp0'])
+                    table.pop()
                 links = {r['ifname']: r for r in data[('ip', '-j', '-d', 'link', 'show')]}
                 links['eth6.6']['flags'] = ['UP']
                 self.assertEqual(ms.inventory()['parents'], ['eth4', 'eth6'])
@@ -577,6 +584,15 @@ class RoutingRefresh(unittest.TestCase):
         self.line = ' '.join(ms.rule_key(ms.VOICE, self.spec))
         self.state = {ms.VOICE: dict(parent='eth4', service=self.cfg['voice'], policies=1)}
         ms.save(self.state)
+
+    def test_no_repair_if_a_bridge_became_a_default_route(self):
+        table=[dict(dst='default',nexthops=[dict(dev='ppp0'),dict(dev='br0')])]
+        addrs=json.dumps([dict(ifname='br0',addr_info=[dict(local='10.73.0.1',prefixlen=24)])])
+        with patch.object(ms,'routes',return_value=table),patch.object(ms,'owner',return_value=True), \
+                patch.object(ms,'read',side_effect=['','',addrs]),patch.object(ms,'command') as cmd:
+            with self.assertRaisesRegex(ValueError,'selected LAN'):
+                ms.restore_policies(self.cfg)
+            cmd.assert_not_called()
 
     def test_partial_cleanup_skips_a_replaced_policy_and_preserves_a_changed_rule(self):
         marker = 'ucgf-movistar-3-0011223344556677'

@@ -362,6 +362,18 @@ class ManagerUpdates(unittest.TestCase):
                 up.manager('manager-daily')
                 deploy.assert_not_called()
 
+    def test_each_asset_is_hashed_once_and_both_pins_must_match(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.object(up,'get',self.fetch), \
+                patch.object(up,'sha',wraps=up.sha) as digest:
+            target=up.download_manager(self.row,Path(tmp))
+            self.assertEqual([c.args[0].name for c in digest.call_args_list],
+                             [target.name+'.sha256',target.name])
+            checksum=self.root/(target.name+'.sha256')
+            checksum.write_text('a'*64+'  '+target.name+'\n')
+            self.row['assets'][0]['digest']='sha256:'+up.sha(checksum)
+            with self.assertRaisesRegex(ValueError,'checksum mismatch'):
+                up.download_manager(self.row,Path(tmp))
+
     def test_oversized_archive_manifest_is_rejected_before_staging(self):
         import zipfile
         target=self.data/'next'

@@ -524,13 +524,16 @@ def download_manager(row,folder):
                 and 0<asset['size']<=limit,'Unexpected GitHub asset')
         path=folder/filename
         get(base+filename,path,limit)
-        require(path.stat().st_size==asset['size'] and asset.get('digest')=='sha256:'+sha(path),
-                'GitHub asset digest mismatch')
+        require(path.stat().st_size==asset['size'],'GitHub asset size mismatch')
+        digest=sha(path)
+        require(asset.get('digest')=='sha256:'+digest,'GitHub asset digest mismatch')
         if path!=target:
             parts=path.read_text('ascii').split()
             require(len(parts)==2 and parts[1]==name,'Incorrect release checksum file')
             expected=validate_pin(parts[0])
-    require(sha(target)==expected,'Manager ZIP checksum mismatch')
+        else:
+            # Compare both independently published values to the same bytes.
+            require(digest==expected,'Manager ZIP checksum mismatch')
     return target
 
 

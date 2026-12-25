@@ -122,6 +122,23 @@ def routes():
     return json.loads(read('ip', '-j', '-4', 'route', 'show', 'table', 'all'))
 
 
+def default_devices(table):
+    """Include every interface on a multipath default, even with no top-level dev."""
+    devices = set()
+    for row in table:
+        if row.get('dst') not in ('default', '0.0.0.0/0'):
+            continue
+        if row.get('dev'):
+            devices.add(row['dev'])
+        hops = row.get('nexthops', [])
+        require(isinstance(hops, list), 'Cannot verify the default route')
+        for hop in hops:
+            require(isinstance(hop, dict) and isinstance(hop.get('dev'), str) and hop['dev'],
+                    'Cannot verify a default route interface')
+            devices.add(hop['dev'])
+    return devices
+
+
 def physical(name):
     """Offer only supported WAN ports, including Fiber switch ports."""
     if not isinstance(name, str) or not PORT.fullmatch(name) or len(name) > 15:
@@ -154,7 +171,7 @@ def inventory():
     vlans = [(p, tag) for _, p, tag in tagged]
     parents = sorted({p for name, p, tag in tagged if tag == 6 and name in uplinks
                       and p in uplinks and physical(p)})
-    default = {r.get('dev') for r in table if r.get('dst') == 'default'}
+    default = default_devices(table)
     addresses = {r['ifname']: [f"{a['local']}/{a['prefixlen']}" for a in r.get('addr_info', ())
                                if a.get('scope') == 'global'] for r in addrs}
     bridges = {r['ifname'] for r in rows if r.get('linkinfo', {}).get('info_kind') == 'bridge'}
@@ -169,15 +186,18 @@ def inventory():
     tools = [tool for tool in (*PROXIES, 'udhcpc', 'iptables', 'iptables-save') if shutil.which(tool)]
     if 'udhcpc' not in tools and shutil.which('busybox') and 'udhcpc' in read('busybox', '--list').splitlines():
         tools.append('busybox')
-    running = set()
+    proxies = {name.encode() for name in (*PROXIES, 'pimd', 'mcproxy')}
+    proxy_busy = False
     for path in Path('/proc').glob('[0-9]*/comm'):
         try:
-            running.add(path.read_text().strip())
+            if path.read_bytes().strip() in proxies:
+                proxy_busy = True
+                break
         except OSError:
             continue
     firewall = read('iptables-save') if 'iptables-save' in tools else ''
     return dict(parents=parents, lans=lans, vlans=vlans, links=[r['ifname'] for r in rows],
-                addresses=addresses, tools=tools, proxy_busy=bool(running.intersection((*PROXIES, 'pimd', 'mcproxy'))),
+                addresses=addresses, tools=tools, proxy_busy=proxy_busy,
                 sip=all((Path('/sys/module') / m).is_dir() for m in ('nf_nat_sip', 'nf_conntrack_sip')),
                 defaults=sorted(str(d) for d in default if d),
                 forwarding=Path('/proc/sys/net/ipv4/ip_forward').read_text().strip() == '1',
@@ -791,13 +811,14 @@ def verify_network(config, state):
     require(not (RUN/'lease-error').exists(), 'Check voice DHCP')
     fw = read('iptables-save').splitlines()
     table = routes()
+    uplinks = default_devices(table)
     addresses = {r['ifname']: [f"{a['local']}/{a['prefixlen']}" for a in r.get('addr_info', ())]
                  for r in json.loads(read('ip', '-j', '-4', 'addr', 'show'))}
     for dev, service in devices(config).items():
         record = state[dev]
         require(record['service'] == service and record['parent'] == config['parent'] and owner(dev, record),
                 f'Check VLAN {TAGS[dev]} and its settings')
-        require(all(addr in addresses.get(lan, ()) for lan, addr in service['lans'].items()),
+        require(all(lan not in uplinks and addr in addresses.get(lan, ()) for lan, addr in service['lans'].items()),
                 'A selected LAN changed')
         lease_data = record.get('lease')
         require(lease_data and lease_data[0] in addresses.get(dev, ()), f'No valid address on {dev}')

@@ -379,6 +379,20 @@ PROBE_NAME='dns-healthcheck.test'
 OLD_PROBE='ucg-block.test'
 
 
+def yaml_block(text,key):
+    """Locate a unique top-level block in AdGuard output without splitting every rule."""
+    header=key+':'
+    marker='\n'+header
+    start=0 if text.startswith(header) else text.find(marker)+1
+    require(text.startswith(header,start) and text.find(marker,start)==-1,
+            'Expected one AdGuard section for '+key)
+    newline=text.find('\n',start)
+    first=newline+1 if newline>=0 else len(text)
+    require(not text[start+len(header):first].strip(),'Expected standard AdGuard settings for '+key)
+    next_key=re.compile(r'^[^ #\r\n]',re.MULTILINE).search(text,first)
+    return first,next_key.start() if next_key else len(text)
+
+
 def quiet_probe(raw):
     """Edit only the two ignore lists in AdGuard's own serialized configuration."""
     sections=('querylog','statistics')
@@ -395,19 +409,16 @@ def quiet_probe(raw):
             if PROBE_NAME not in names:names.append(PROBE_NAME)
             section['ignored_enabled']=True
         return json.dumps(data,ensure_ascii=False,allow_nan=False)
-    lines=raw.splitlines(keepends=True)
-    in_rules=False
-    for i,line in enumerate(lines):
-        if line.strip() and not line.startswith((' ','#')):
-            in_rules=line.strip()=='user_rules:'
-        if in_rules and line.startswith('  - ') and line[4:].strip().strip("'\"")=='||'+OLD_PROBE+'^':
-            lines[i]=line.replace(OLD_PROBE,PROBE_NAME)
+    # Keep large custom rule sets intact unless the legacy rule is present.
+    if '||'+OLD_PROBE+'^' in raw and re.search(r'^user_rules:[ \t\r]*$',raw,re.MULTILINE):
+        start,end=yaml_block(raw,'user_rules')
+        legacy=r"""(?m)^(  - [ \t]*['"]?\|\|)ucg-block\.test(?=\^['"]?[ \t\r]*$)"""
+        raw=raw[:start]+re.sub(legacy,r'\g<1>'+PROBE_NAME,raw[start:end])+raw[end:]
     for key in sections:
-        starts=[i for i,line in enumerate(lines) if line.rstrip()==key+':']
-        require(len(starts)==1,'Expected standard AdGuard settings for '+key)
-        start=starts[0]+1
-        end=next((i for i in range(start,len(lines)) if not lines[i].startswith((' ','#','\n'))),len(lines))
-        body=lines[start:end]
+        start,end=yaml_block(raw,key)
+        original=raw[start:end]
+        body=original.splitlines(keepends=True)
+        if body and not body[-1].endswith('\n'):body[-1]+='\n'
         for field in ('ignored_enabled','ignored'):
             indices=[i for i,line in enumerate(body) if line.startswith('  '+field+':')]
             require(len(indices)<=1,'Duplicate AdGuard ignore setting')
@@ -417,7 +428,7 @@ def quiet_probe(raw):
                 require(value in ('true','false',''),'Unexpected AdGuard ignore switch')
                 body[i:i+len(indices)]=['  ignored_enabled: true\n']
             else:
-                require(value in ('','[]','null'),'Expected a standard AdGuard ignore list')
+                require(value in ('','[]','null','['+PROBE_NAME+']'),'Expected a standard AdGuard ignore list')
                 body[i:i+len(indices)]=['  ignored:\n']
                 j=i+1
                 while j<len(body) and body[j].startswith('    - '):j+=1
@@ -427,8 +438,11 @@ def quiet_probe(raw):
                 if not any(line[6:].strip() in (PROBE_NAME,"'"+PROBE_NAME+"'",json.dumps(PROBE_NAME))
                            for line in body[i+1:j]):
                     body.insert(i+1,'    - '+PROBE_NAME+'\n')
-        lines[start:end]=body
-    return ''.join(lines)
+        updated=''.join(body)
+        if updated!=original:
+            separator='' if raw[start-1]=='\n' else '\n'
+            raw=''.join((raw[:start],separator,updated,raw[end:]))
+    return raw
 
 
 def migrate_probe(path):
@@ -516,12 +530,13 @@ def rate_summary(text):
     else:
         # AdGuard writes a top-level dns mapping with space-indented keys.
         # Unknown layouts, aliases and duplicate keys are left to the web UI.
-        lines = text.splitlines()
-        if lines.count('dns:') != 1:
+        try:
+            start,end=yaml_block(text,'dns')
+        except ValueError:
             return ''
         seen = {}
         width = 0
-        for line in lines[lines.index('dns:')+1:]:
+        for line in config_lines(text[start:end]):
             if not line.strip() or line.lstrip().startswith('#'):
                 continue
             if not line.startswith(' '):
@@ -1139,18 +1154,30 @@ def sync_dir(folder):
 
 
 def list_digest(path):
+    """Hash normalized rules in bounded blocks, preserving the per-line size limit."""
     digest=hashlib.sha256()
     count=0
     with path.open('rb') as f:
-        while True:
-            line=f.readline(65537)
-            if not line:break
-            require(len(line)<=65536 and b'\x00' not in line,'Invalid filter line')
-            stripped=line.strip()
-            if not stripped or stripped.startswith((b'!',b'#',b'[')):continue
-            require(not stripped.startswith(b'<'),'Invalid filter content')
-            digest.update(stripped+b'\n')
-            count+=1
+        for block in iter(lambda:f.read(65536),b''):
+            if not block.endswith(b'\n'):
+                # Only the last line can exceed the limit. Include its newline.
+                remaining=block.rfind(b'\n')+1
+                tail=f.readline(remaining+1)
+                require(len(tail)<=remaining,'Invalid filter line')
+                block+=tail
+            require(b'\x00' not in block,'Invalid filter line')
+            # Plain domain lists already have exactly the canonical form.
+            if (block.endswith(b'\n') and not block.startswith(b'\n') and b'\n\n' not in block
+                    and not any(ch in block for ch in b'!#[< \t\r\v\f')):
+                digest.update(block)
+                count+=block.count(b'\n')
+                continue
+            for line in block.split(b'\n'):
+                stripped=line.strip()
+                if not stripped or stripped.startswith((b'!',b'#',b'[')):continue
+                require(not stripped.startswith(b'<'),'Invalid filter content')
+                digest.update(stripped+b'\n')
+                count+=1
     require(count>0,'No filter rules')
     return digest.hexdigest(),count
 
@@ -1245,7 +1272,16 @@ def repair_cache():
 def activate_cache(active,root,signature,sources,raw):
     """Retry a cold start once before restoring the complete previous set."""
     spare=root/'next'
+    config=D/'agh/AdGuardHome.yaml'
+    def unchanged():
+        require(cache_signature(active,sources)==signature and not config.is_symlink() and
+                config.is_file() and config.stat().st_size<=2*MIB and config.read_text(encoding='utf-8')==raw,
+                'Settings or filters changed')
+    # Do not stop a healthy resolver for edits made during the download.
+    # Check again once it has stopped to catch edits in the intervening window.
+    unchanged()
     for key in sources:
+        if os.path.samefile(active/f'{key}.txt',spare/f'{key}.txt'):continue
         before=generation(active,key)
         after=generation(spare,key)
         if before!=after:break
@@ -1256,8 +1292,7 @@ def activate_cache(active,root,signature,sources,raw):
     sync_dir(root)
     try:
         service_action('stop')
-        require(cache_signature(active,sources)==signature and
-                (D/'agh/AdGuardHome.yaml').read_text()==raw,'Settings or filters changed')
+        unchanged()
         cache_exchange(active,spare)
         for _ in range(2):
             service_action('start')
@@ -1283,7 +1318,7 @@ def pressure_ok():
     except (OSError,ValueError,IndexError):return False
 
 
-def prepare_cache(active,root,sources,signature,due,download):
+def prepare_cache(active,root,sources,signature,due,download,*,reserve=0):
     import shutil
     spare=root/'next'
     pending=root/'pending'
@@ -1292,7 +1327,10 @@ def prepare_cache(active,root,sources,signature,due,download):
     spare.mkdir(mode=0o700)
     keep=False
     try:
-        keep=stage_filters(active,spare,sources,signature,due,download)
+        changed=stage_filters(active,spare,sources,signature,due,download)
+        if changed and reserve:
+            require(pressure_ok() and memory_capacity()[1]>=reserve,'Low memory')
+        keep=changed
         return keep
     finally:
         # A failed transfer can leave up to a full cache on flash. Never
@@ -1367,13 +1405,13 @@ def review_cache():
     stage=size>=21*MIB or (size>=14*MIB and need>budget)
     if not had_window and not stage:review_headroom(root,actual,total,available,anon,True)
     if not stage:return
-    if available<max(300,min(1024,total//8)) or budget<224:return
+    reserve=max(300,min(1024,total//8))
+    if available<reserve or budget<224:return
     if shutil.disk_usage(root).free<2*CACHE_MAX+64*MIB:return
     last=root/'attempt'
     if last.exists() and now-last.stat().st_mtime<1800:return
     write_private(last,b'1\n')
-    if not prepare_cache(active,root,sources,signature,due,registry_download):return
-    require(pressure_ok() and memory_capacity()[1]>=max(300,min(1024,total//8)),'Low memory')
+    if not prepare_cache(active,root,sources,signature,due,registry_download,reserve=reserve):return
     activate_cache(active,root,signature,sources,raw)
     print('AdGuard · Staged filters verified')
 

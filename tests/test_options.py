@@ -212,8 +212,14 @@ class Settings(unittest.TestCase):
             self.assertEqual(go.call_count,2)
             self.assertIn('--shields-up=true',go.call_args.args)
     def test_pause_when_restore_fails(self):
-        with patch.object(ts,'info',return_value=current()),patch.object(ts,'wait',side_effect=ValueError()),patch.object(ts,'ts') as go:
+        with patch.object(ts,'info',return_value=current()),patch.object(ts,'wait',side_effect=[ValueError(),ValueError(),None]) as wait,patch.object(ts,'ts') as go:
             with self.assertRaisesRegex(ValueError,'paused'):ts.change('ts-options','','false','true','')
+            go.assert_called_with('down')
+            wait.assert_called_with({'state':'Stopped'})
+    def test_no_pause_claim_if_tailscale_did_not_confirm(self):
+        with patch.object(ts,'info',return_value=current()),patch.object(ts,'wait',side_effect=ValueError()),patch.object(ts,'ts') as go:
+            with self.assertRaisesRegex(ValueError,'Check the node manually'):
+                ts.change('ts-options','','false','true','edge')
             go.assert_called_with('down')
     def test_never_set_if_disconnected(self):
         for old in [current(protected=False),current(state='NeedsLogin'),current(state='Stopped')]:
@@ -232,6 +238,13 @@ class Settings(unittest.TestCase):
         run.assert_not_called()
 
 class DNSRateReport(unittest.TestCase):
+    def test_reject_duplicate_after_large_unrelated_section(self):
+        dns='dns:\n  ratelimit: 50\n  ratelimit_subnet_len_ipv4: 32\n'
+        rules='user_rules:\n'+'  - ||something.test^\n'*10000
+        self.assertIn('per IPv4 address',lan.rate_summary(dns+rules))
+        for other in (dns,'dns: {}\n','dns: &other\n'):
+            self.assertEqual(lan.rate_summary(dns+rules+other),'')
+
     def test_shared_rate_safe_output(self):
         y = 'users:\n  - password: do-not-show\ndns:\n  port: 11053\n  ratelimit: 50\n  ratelimit_subnet_len_ipv4: 24\n'
         r = lan.rate_summary(y)

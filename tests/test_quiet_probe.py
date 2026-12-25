@@ -55,6 +55,19 @@ class FilterCheck(unittest.TestCase):
 
 
 class QuietProbe(unittest.TestCase):
+    def test_seeded_ignore_list_and_last_line_without_newline(self):
+        raw=('user_rules:\n'+'  - ||example.test^\n'*5000+
+             'querylog:\n  ignored: [dns-healthcheck.test]\nstatistics:\n  enabled: true')
+        new=lan.quiet_probe(raw)
+        self.assertEqual(new.count(lan.PROBE_NAME),2)
+        self.assertEqual(new.count('||example.test^'),5000)
+        self.assertIn('  enabled: true\n  ignored_enabled: true\n',new)
+        self.assertEqual(lan.quiet_probe(new),new)
+
+    def test_duplicate_or_ambiguous_sections_leave_config_untouched(self):
+        for extra in ('querylog: {}\n','statistics:\n','querylog: &alias\n'):
+            with self.assertRaises(ValueError):lan.quiet_probe(CONFIG+extra)
+
     def test_upgrade_legacy_name(self):
         old=CONFIG.replace('dns-healthcheck.test','ucg-block.test').replace('private.test','ucg-block.test')
         new=lan.quiet_probe(old)
