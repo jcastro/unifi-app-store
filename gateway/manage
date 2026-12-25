@@ -70,6 +70,32 @@ updates_needed() {
     if [[ -f $D/manager-auto && "+$APPS+" != *+movistar+* && "+$APPS+" != *+stopliga+* ]]; then return 0; fi
     [[ -f $D/autoupdate ]] && { has_ag || has_ts; }
 }
+if [[ -f $D/pending/addition || -f $D/pending/removal ]]; then
+    case "${1:-}" in
+        recover|repair|status|doctor|connectivity|panel-inventory|startup|check-lan|watch|clear|ts-policy) ;;
+        *) die 'App change interrupted. Choose Repair first.' ;;
+    esac
+fi
+
+# This shell sleeps between checks. Enter the loop before Bash loads the
+# installation, migration and removal routines for the life of the service.
+if [[ ${1:-} == updates-watch ]]; then
+    if marked; then load_apps "$C"; fi
+    sleep 90
+    while [[ ( -f $D/autoupdate || -f $D/manager-auto ) && -f $D/enabled && -x $C/manage ]]; do
+        # The daily commands still check their flags and deadlines under
+        # lock. Older releases after rollback only support the delay query.
+        plan=$(python3 -IBS "$C/updates.py" schedule) || plan=both
+        if [[ $plan =~ ^[1-9][0-9]{0,2}$ ]]; then sleep "$plan"; continue; fi
+        if [[ -f $D/autoupdate && ( $plan == apps || $plan == both ) ]]; then "$C/manage" updates-daily || log 'App update pending review'; fi
+        if [[ -f $D/manager-auto && ( $plan == manager || $plan == both ) ]]; then "$C/manage" manager-daily || log 'Manager update pending review'; fi
+        delay=$(python3 -IBS "$C/updates.py" delay) || delay=900
+        [[ $delay =~ ^[1-9][0-9]{0,2}$ ]] || delay=900
+        sleep "$delay"
+    done
+    exit 0
+fi
+
 selected_units() {
     ACTIVE=()
     if has_ag; then ACTIVE+=("$AG"); fi
@@ -110,13 +136,25 @@ check_ports() {
 lan_records() {
     local excluded
     excluded=$(ip -4 route show table all | awk '$1=="default" {for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}') || return 1
-    ip -o -4 addr show scope global | awk -v deny="$excluded" '
-        BEGIN{split(deny, list, "\n");for(i in list)wan[list[i]]=1}
+    # Pass one name per line without awk -v reinterpreting newlines or escapes.
+    ip -o -4 addr show scope global | UCG_WAN_DEVICES="$excluded" awk '
+        BEGIN{split(ENVIRON["UCG_WAN_DEVICES"], list, "\n");for(i in list)wan[list[i]]=1}
         { dev=$2;sub(/@.*/,"",dev) }
         dev ~ /^(lo$|tun|tap|tailscale|wg|vtun|vti|ipsec|ppp|wan|docker|veth|zt)/ || wan[dev] {next}
         dev !~ /^[A-Za-z0-9_.-]+$/ || $4 !~ /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/ {next}
         {print dev,$4}'
 }
+# This read-only operation runs on every DNS watch cycle and on Tailscale
+# LAN validation. Stop here before Bash parses the installation routines.
+if [[ ${1:-} == lan-records ]]; then
+    if marked; then
+        load_apps "$C"
+        if has_ag; then read_ports "$D/ports.conf"; fi
+    fi
+    lan_records
+    exit 0
+fi
+
 lan_dev() {
     local records dev='' iface addr
     if (( $# == 2 )); then records=$2; else records=$(lan_records) || die 'Cannot read LAN addresses'; fi
@@ -505,7 +543,12 @@ rule() {
     iptables -w 3 -t nat "$action" PREROUTING -i "$iface" -s "$src" -d "$gw/32" -p "$proto" --dport 53 \
         -m comment --comment ucgf-dns-v1 -j REDIRECT --to-ports "$DNS_PORT"
 }
-multi_dns() { python3 -IB "$C/lan.py" "$@"; }
+multi_dns() {
+    # The recovery timer calls this every five minutes. There is nothing
+    # to repair unless a filter directory exchange has been journaled.
+    if [[ $1 == cache-repair && ! -e $D/filter-recovery/pending && ! -L $D/filter-recovery/pending ]]; then return 0; fi
+    python3 -IBS "$C/lan.py" "$@"
+}
 check_local_dns() {
     # A local DNS change must not require another app to be online.
     local APPS=adguard
@@ -557,7 +600,7 @@ clear_rules() {
     done
 }
 watch() {
-    if [[ -f $D/lan.json ]]; then exec python3 -IB "$C/lan.py" watch; fi
+    if [[ -f $D/lan.json ]]; then exec python3 -IBS "$C/lan.py" watch; fi
     scope
     # ExecStopPost is responsible for cleanup, including failed starts.
     while true; do
@@ -1767,12 +1810,6 @@ case "${1:-}" in
             esac
         fi ;;
 esac
-if [[ -f $D/pending/addition || -f $D/pending/removal ]]; then
-    case "${1:-}" in
-        recover|repair|status|doctor|connectivity|lan-records|panel-inventory|startup|check-lan|watch|clear|ts-policy|updates-watch) ;;
-        *) die 'App change interrupted. Choose Repair first.' ;;
-    esac
-fi
 case "${1:-}" in
     login|routes|ts-options|ts-info|ts-check|ts-pause|ts-resume|ts-policy) has_ts || die 'Tailscale is not installed' ;;
     dns-on|dns-off|lan-on|lan-preview|watch|clear|edit-dns|panel-set|check-lan)
@@ -1816,7 +1853,6 @@ case "${1:-}" in
         "${ms[@]}" "${1#movistar-}" ;;
     doctor) doctor ;;
     connectivity) connectivity ;;
-    lan-records) lan_records ;;
     panel-inventory)
         platform boot
         printf 'UCG_ARCH=%s\nUCG_MODEL=%s\nUCG_OS=%s\nUCG_NETWORK=%s\nUCG_EXISTS=1\nUCG_BUSY=\n' "$ARCH" "$MODEL_ID" "$UOS" "$NETWORK"
@@ -1889,15 +1925,6 @@ case "${1:-}" in
         exec 8>/run/ucg-fiber.updates.lock
         flock -n 8 || die 'Another version check is running'
         python3 -IB "$C/updates.py" "${1#updates-}" "${@:2}" ;;
-    updates-watch)
-        sleep 90
-        while [[ ( -f $D/autoupdate || -f $D/manager-auto ) && -f $D/enabled && -x $C/manage ]]; do
-            if [[ -f $D/autoupdate ]]; then "$C/manage" updates-daily || log 'App update pending review'; fi
-            if [[ -f $D/manager-auto ]]; then "$C/manage" manager-daily || log 'Manager update pending review'; fi
-            delay=$(python3 -IB "$C/updates.py" delay) || delay=900
-            [[ $delay =~ ^[1-9][0-9]{0,2}$ ]] || delay=900
-            sleep "$delay"
-        done ;;
     updates-on|manager-on|updates-off|manager-off)
         exec 8>/run/ucg-fiber.updates.lock
         flock -n 8 || die 'A version check is running. Try again when it finishes.'

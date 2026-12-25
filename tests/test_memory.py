@@ -14,6 +14,16 @@ import ucg
 
 
 class Budget(unittest.TestCase):
+    def test_large_rule_sections_keep_line_boundaries_and_byte_counts(self):
+        rows=['  - ||example.test^','  - café','  - '+'x'*66000]
+        rules=[rows[0]]*5000+rows[1:]
+        text=('filters:\r\n  - enabled: true\r\n    id: 556\r\n    url: '+lan.REGISTRY_URL+
+              '70.txt\r\nuser_rules:\r\n'+'\r\n'.join(rules)+
+              '\r\nfiltering:\n  filters_update_interval: 24')
+        self.assertEqual(list(lan.config_lines(text)),text.splitlines())
+        self.assertEqual(lan.filter_inputs(text),([556],sum(len(rule.encode()) for rule in rules)))
+        self.assertEqual(lan.update_sources(text),(86400,{556:70}))
+
     def test_total_available_and_observed_workload_are_independent(self):
         mib=lan.MIB
         self.assertEqual(lan.memory_plan(1024,500,0,11*mib,0),(272,192))
@@ -411,6 +421,7 @@ class Refresh(unittest.TestCase):
         for bad in ['<html>','\x00','! just a comment\n','']:
             with self.assertRaises(ValueError):self.prepare(bad)
             self.assertTrue(self.old.read_text().startswith('||old'))
+            self.assertFalse((self.root/'next').exists())
         self.assertFalse(self.prepare('||old.example^\n'))
         self.assertFalse((self.root/'pending').exists())
 

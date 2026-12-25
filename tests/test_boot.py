@@ -48,6 +48,34 @@ class Snapshot(unittest.TestCase):
             with self.assertRaises(ValueError):lan.config_snapshot(False)
             self.assertEqual(self.path.read_bytes(),raw)
 
+    def test_valid_config_does_not_load_yaml_or_backup_into_memory(self):
+        with patch.object(lan,'config_valid',return_value=True), \
+                patch.object(Path,'read_bytes',side_effect=AssertionError('unexpected full copy')):
+            lan.config_snapshot(False)
+
+    def test_recovery_refuses_concurrent_edits_during_validation(self):
+        self.path.write_bytes(self.good[:-3])
+        def validate(file):
+            if file==self.path:return False
+            self.path.write_bytes(b'changed by operator')
+            return True
+        with patch.object(lan,'config_valid',side_effect=validate),self.assertRaises(ValueError):
+            lan.config_snapshot(False)
+        self.assertEqual(self.path.read_bytes(),b'changed by operator')
+        self.assertFalse((self.root/'agh/AdGuardHome.incomplete').exists())
+
+    def test_recovery_does_not_replace_a_new_file_of_the_same_size(self):
+        prefix=self.good[:-3]
+        self.path.write_bytes(b'?'*len(prefix))
+        def validate(file):
+            replacement=self.root/'replacement'
+            replacement.write_bytes(prefix)
+            os.replace(replacement,self.path)
+            return file!=self.path
+        with patch.object(lan,'config_valid',side_effect=validate),self.assertRaises(ValueError):
+            lan.config_snapshot(False)
+        self.assertEqual(self.path.read_bytes(),prefix)
+
     def test_changed_bindings_and_binary_require_manual_review(self):
         self.path.write_bytes(self.good[:-2])
         for file in ('address','ports.conf','allowed-dns','extra-lans','panel.conf'):
@@ -97,6 +125,82 @@ class Snapshot(unittest.TestCase):
 
 
 class Recovery(unittest.TestCase):
+    def test_fast_lan_inventory_preserves_selection_and_wan_exclusions(self):
+        source=(ucg.GATEWAY/'manage').read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            current=root/'current'
+            current.mkdir()
+            (root/'owner').write_text('# ucg-fiber-tools v1\n')
+            (current/'components').write_text('adguard+stopliga+tailscale\n')
+            fake_ip=r'''
+ip() {
+    if [[ $1 == -4 ]]; then
+        printf '%s\n' 'default via 10.1.0.1 dev eth0 table 23' 'default dev br2'
+    else
+        printf '%s\n' '1: eth0 inet 10.1.0.2/24' '2: br0 inet 10.2.0.1/24' \
+            '3: br2 inet 10.3.0.1/24' '4: wg0 inet 192.168.9.1/24' '5: br3@eth0 inet 172.16.0.1/24'
+    fi
+}
+'''
+            script=source.replace('D=/data/ucg-fiber\n','D=$2\n'+fake_ip)
+            def invoke():
+                return sp.run(['bash','-s','--','lan-records',tmp],input=script,
+                              text=True,capture_output=True,timeout=10)
+            result=invoke()
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(result.stdout,'br0 10.2.0.1/24\nbr3 172.16.0.1/24\n')
+            (root/'ports.conf').write_text('bad ports\n')
+            self.assertNotEqual(invoke().returncode,0)
+            (root/'ports.conf').unlink()
+            (current/'components').write_text('invalid+invalid\n')
+            self.assertNotEqual(invoke().returncode,0)
+
+    def test_watcher_dispatches_only_due_jobs_and_supports_rollback(self):
+        source=(ucg.GATEWAY/'manage').read_text()
+        fakes=r'''
+PLAN=$3
+sleep(){ if [[ $1 != 90 ]]; then echo "wait $1"; exit 0; fi; }
+python3(){
+    case "$3" in
+        schedule) [[ $PLAN != legacy ]] || return 1; echo "$PLAN" ;;
+        delay) echo 70 ;;
+        *) exit 92 ;;
+    esac
+}
+'''
+        script=source.replace('D=/data/ucg-fiber\n','D=$2\n'+fakes)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for name in ('enabled','autoupdate','manager-auto'):
+                (root/name).touch()
+            stub=root/'current/manage'
+            stub.parent.mkdir()
+            stub.write_text('#!/bin/bash\necho "$1"\n')
+            stub.chmod(0o700)
+            def invoke(plan):
+                result=sp.run(['bash','-s','--','updates-watch',tmp,plan],input=script,
+                              text=True,capture_output=True,timeout=10)
+                self.assertEqual(result.returncode,0,result.stderr)
+                return result.stdout.splitlines()
+            self.assertEqual(invoke('900'),['wait 900'])
+            self.assertEqual(invoke('apps'),['updates-daily','wait 70'])
+            self.assertEqual(invoke('manager'),['manager-daily','wait 70'])
+            for plan in ('both','legacy'):
+                self.assertEqual(invoke(plan),['updates-daily','manager-daily','wait 70'])
+            (root/'manager-auto').unlink()
+            self.assertEqual(invoke('both'),['updates-daily','wait 70'])
+            (root/'pending').mkdir()
+            for name in ('addition','removal'):
+                marker=root/'pending'/name
+                marker.touch()
+                result=sp.run(['bash','-s','--','updates-watch',tmp,'apps'],input=script,
+                              text=True,capture_output=True,timeout=10)
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn('App change interrupted',result.stderr)
+                self.assertEqual(result.stdout,'')
+                marker.unlink()
+
     def check_script(self,action,success=True):
         source=(ucg.GATEWAY/'manage').read_text()
         script,separator,_=source.partition('\ncase "${1:-}" in\n    trial|exercise|')
@@ -121,6 +225,17 @@ recover_local(){ echo local; }
         self.assertEqual(p.returncode==0,success,p.stdout+p.stderr)
         self.assertNotIn('Unexpected systemctl',p.stderr)
         return p.stdout+p.stderr
+
+    def test_only_skip_idle_repair_when_there_is_no_journal(self):
+        result=self.check_script(r"""
+python3(){ printf '%s\n' "$3"; }
+multi_dns cache-repair
+mkdir "$D/filter-recovery"
+touch "$D/filter-recovery/pending"
+multi_dns cache-repair
+multi_dns cache-review
+""")
+        self.assertEqual(result.splitlines(),['cache-repair','cache-review'])
 
     def test_new_install_enables_one_watcher_for_both_schedules(self):
         # Exercise the actual install and unit selection without touching systemd.

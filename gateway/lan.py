@@ -179,12 +179,11 @@ def exact(rule):
     return ipt(table, '-C', chain, *opts, absent=True) is not None
 
 
-def inventory(table, chains=None, fingerprints=None):
+def inventory(table, chains=None, *, listing=None):
     """Collect just the definitions and references in our own namespace."""
     state = {}
-    listing = ipt(table, '-S')
-    if fingerprints is not None:
-        fingerprints.append(hashlib.sha256(listing.encode()).digest())
+    if listing is None:
+        listing = ipt(table, '-S')
     for line in listing.splitlines():
         # Collect only the requested parent chains for this pass.
         row = None
@@ -320,19 +319,23 @@ def check_policy(rows,port,apply=False,verify=False,*,previous=None):
     if 'target' in rows[0]:
         require((D/'address').read_text().strip()==rows[0]['addr'],'The LAN serving DNS has changed')
     devs=available()
-    parents={'PREROUTING':[]}
-    zones={row['zone']:[] for row in rows}
-    zones[HOOK]=[]
-    fingerprints=[] if apply else None
-    data={'nat':inventory('nat',parents,fingerprints),'filter':inventory('filter',zones,fingerprints)}
+    listings={}
     if apply:
-        # Both full tables and the live LAN inventory are read every time.
-        # Never retain the listings or assume a successful write is already visible.
-        key=(tuple(fingerprints),port,json.dumps([rows,devs],sort_keys=True))
+        # Always read both live tables. Check their bytes before parsing the
+        # rules, and only carry the digests across passes. A hit never renews
+        # the full verification deadline. A write never seeds this cache.
+        listings={table:ipt(table,'-S') for table in ('nat','filter')}
+        fingerprints=tuple(hashlib.sha256(body.encode()).digest() for body in listings.values())
+        key=(fingerprints,port,json.dumps([rows,devs],sort_keys=True))
         now=time.monotonic()
         if previous is not None and previous[0]==key and 0<=now-previous[1]<FULL_CHECK_SECONDS:
             return previous
         changed=False
+    parents={'PREROUTING':[]}
+    zones={row['zone']:[] for row in rows}
+    zones[HOOK]=[]
+    data={'nat':inventory('nat',parents,listing=listings.pop('nat',None)),
+          'filter':inventory('filter',zones,listing=listings.pop('filter',None))}
     order=parents['PREROUTING']
     require(not any(OLD_TAG in token for rule in order for token in rule),'Rules from a previous manager remain. Check DNS before continuing.')
     own=[i for i,r in enumerate(order) if len(r)>=4 and r[-2]=='-j' and r[-1].startswith('UCGF_LAN_')]
@@ -482,7 +485,13 @@ def probe(host,port,tcp):
 def healthy(rows,port):
     command('systemctl','is-active','--quiet','ucgf-adguard.service')
     listeners=set()
-    for line in command('ss','-H','-lntu').splitlines():
+    # Only request sockets on the configured DNS port. Some older builds
+    # of ss lack filter expressions, so keep the full listing as a fallback.
+    try:
+        listing=command('ss','-H','-lntu','sport','=',f':{port}')
+    except RuntimeError:
+        listing=command('ss','-H','-lntu')
+    for line in listing.splitlines():
         cols=line.split()
         if len(cols)>=5:
             listeners.add((cols[0],cols[4]))
@@ -662,7 +671,7 @@ def write_atomic(path,data,mode):
     try:
         with staging.open('xb') as f:
             os.fchmod(f.fileno(),mode)
-            if isinstance(data,bytes):
+            if isinstance(data,(bytes,memoryview)):
                 f.write(data)
             else:
                 f.writelines(data)
@@ -701,6 +710,12 @@ def snapshot_matches(snapshot,parts):
         return all(current.read(len(block))==block for block in parts) and not current.read(1)
 
 
+def matches_bytes(path,view):
+    # Compare bytes in native blocks. Equality against a memoryview walks
+    # every element individually on the gateway's Python versions.
+    return snapshot_matches(path,(view[i:i+65536].tobytes() for i in range(0,len(view),65536)))
+
+
 def config_snapshot(save):
     """Restore only provable truncation with the complete original account block."""
     path=D/'agh/AdGuardHome.yaml'
@@ -719,22 +734,34 @@ def config_snapshot(save):
         # A concurrent edit aborts the atomic write before os.replace.
         write_private(snapshot,snapshot_parts(path,binding,digest.hexdigest()))
         return
-    raw=path.read_bytes()
+    before=path.stat()
     if config_valid(path):return
-    require(snapshot.is_file(),'No validated AdGuard backup')
-    obj=json.loads(snapshot.read_bytes())
+    after=path.lstat()
+    require(os.path.samestat(before,after) and before.st_mtime_ns==after.st_mtime_ns
+            and before.st_size==after.st_size,'Settings changed during validation')
+    # A healthy start never needs the YAML in this process. For a truncation,
+    # compare against the original in chunks, keeping just one copy in memory.
+    # JSON escaping can expand each source byte to at most six bytes.
+    require(snapshot.is_file() and snapshot.stat().st_size<=6*16*MIB+1024,'No validated AdGuard backup')
+    with snapshot.open(encoding='utf-8') as backup:
+        obj=json.load(backup)
     require(isinstance(obj,dict) and obj.get('binding')==binding and isinstance(obj.get('config'),str),
             'Gateway settings differ from backup')
-    old=obj['config'].encode()
-    require(hashlib.sha256(old).hexdigest()==obj.get('digest') and len(raw)<len(old)
-            and old.startswith(raw) and b'\nusers:\n' in raw and b'\nauth_attempts:' in raw,
+    old=obj.pop('config').encode()
+    size=before.st_size
+    view=memoryview(old)
+    prefix=view[:size]
+    require(0<size<len(old)<=16*MIB and hashlib.sha256(old).hexdigest()==obj.get('digest')
+            and old.find(b'\nusers:\n',0,size)>=0 and old.find(b'\nauth_attempts:',0,size)>=0
+            and matches_bytes(path,prefix),
             'No safe automatic restore. Review the saved configuration.')
     candidate=D/('.validated-'+os.urandom(8).hex()+'.yaml')
     try:
         write_private(candidate,old)
-        require(config_valid(candidate) and candidate.read_bytes()==old and path.read_bytes()==raw,
+        require(config_valid(candidate) and matches_bytes(candidate,view) and matches_bytes(path,prefix),
                 'Cannot validate saved configuration')
-        write_private(D/'agh/AdGuardHome.incomplete',raw)
+        write_private(D/'agh/AdGuardHome.incomplete',prefix)
+        require(matches_bytes(path,prefix),'Settings changed during recovery')
         os.replace(candidate,path)
         print('Recovered truncated AdGuard settings from the validated copy')
     finally:
@@ -749,6 +776,15 @@ SLICE=Path('/sys/fs/cgroup/system.slice')
 AG_UNIT=Path('/etc/systemd/system/ucgf-adguard.service')
 MEMORY_TAG=b'# adaptive-adguard-memory-v1\n'
 DEFAULT_CAP=230
+
+
+def config_lines(text):
+    """Split large rule sets one block at a time, keeping whole YAML lines."""
+    start=0
+    while start<len(text):
+        end=text.find('\n',start+65536)+1 or len(text)
+        yield from text[start:end].splitlines()
+        start=end
 
 
 def filter_inputs(text):
@@ -766,7 +802,10 @@ def filter_inputs(text):
         values={}
         section=''
         custom=0
-        for line in text.splitlines():
+        for line in config_lines(text):
+            if section=='user_rules' and line.startswith('  - '):
+                custom+=len(line) if line.isascii() else len(line.encode())
+                continue
             if not line.strip() or line.lstrip().startswith('#'):continue
             if not line.startswith(' '):
                 section,_,body=line.partition(':')
@@ -1039,7 +1078,8 @@ def registry_sources(raw,ids):
         section=''
         hours=None
         rows=[]
-        for line in raw.splitlines():
+        for line in config_lines(raw):
+            if section not in ('filtering','filters') and line.startswith(' '):continue
             if not line.strip() or line.lstrip().startswith('#'):continue
             if not line.startswith(' '):
                 section,_,body=line.partition(':')
@@ -1246,9 +1286,22 @@ def pressure_ok():
 def prepare_cache(active,root,sources,signature,due,download):
     import shutil
     spare=root/'next'
-    require(not spare.is_symlink() and not (root/'pending').exists(),'Unfinished refresh')
+    pending=root/'pending'
+    require(not spare.is_symlink() and not pending.exists() and not pending.is_symlink(),'Unfinished refresh')
     if spare.exists():shutil.rmtree(spare)
     spare.mkdir(mode=0o700)
+    keep=False
+    try:
+        keep=stage_filters(active,spare,sources,signature,due,download)
+        return keep
+    finally:
+        # A failed transfer can leave up to a full cache on flash. Never
+        # discard either generation once recovery has been journaled.
+        if not keep and not pending.exists() and not pending.is_symlink():
+            shutil.rmtree(spare)
+
+
+def stage_filters(active,spare,sources,signature,due,download):
     changed=False
     deadline=time.monotonic()+55
     total=0
@@ -1270,7 +1323,6 @@ def prepare_cache(active,root,sources,signature,due,download):
         require(total<=CACHE_MAX,'Filter cache too large')
     require(cache_signature(active,sources)==signature,'Filter cache changed')
     cache_signature(spare,sources)
-    if not changed:shutil.rmtree(spare)
     return changed
 
 

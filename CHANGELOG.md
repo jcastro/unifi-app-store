@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.7.5](https://github.com/jcastro/unifi-app-store/releases/tag/v1.7.5) · 2026-12-25
+
+**Lower memory use during checks and safer recovery after interruptions**
+
+- **AdGuard Home** reads large rule sets in blocks, skips a full configuration copy on healthy startup and discards incomplete filter downloads. Recovery checks for concurrent edits before restoring a truncated file.
+- **StopLiga 0.1.4** reuses verified destinations when a route is unchanged. It still checks the VPN and selected devices, rejects duplicate destinations and retries interrupted policy checks.
+- **Automatic updates** use a smaller background watcher and skip unnecessary work between scheduled checks. The new watcher takes effect the next time it starts. Existing schedules and update preferences stay in place.
+- **During the upgrade** from 1.7.4 the DNS monitor and StopLiga may restart. UniFi can briefly answer DNS queries without filtering. AdGuard, its dashboard and Tailscale can keep running.
+- **How to update.** With StopLiga or Movistar installed, rerun the [installer](https://github.com/jcastro/unifi-app-store/blob/v1.7.5/README.md#quick-start) and choose **Updates → Update and keep selected apps and data**. Updated services may briefly restart. Otherwise open `unifistore` and choose **Updates → Manager updates → Check for stable updates**.
+
 ## [1.7.4](https://github.com/jcastro/unifi-app-store/releases/tag/v1.7.4) · 2026-12-24
 
 **Less work on the gateway during routine checks and updates**

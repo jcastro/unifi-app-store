@@ -50,17 +50,23 @@ def require(ok, message):
         raise Problem(message)
 
 
-def timestamp(value, *, precise=False):
-    require(isinstance(value, str) and len(value) <= 40, 'Missing feed timestamp')
+def feed_time(value):
+    if not isinstance(value, str) or len(value) > 40:
+        raise Problem('Missing feed timestamp')
     try:
         if not NATIVE_UTC_SUFFIX and value.endswith('Z'):
             value = value[:-1] + '+00:00'
         moment = dt.datetime.fromisoformat(value)
-        require(moment.tzinfo is not None, 'Missing time zone')
-        result = moment.timestamp()
-        return result if precise else int(result)
+        if moment.tzinfo is None:
+            raise Problem('Missing time zone')
+        return moment
     except (ValueError, OverflowError, OSError):
         raise Problem('Invalid feed timestamp') from None
+
+
+def timestamp(value, *, precise=False):
+    result = feed_time(value).timestamp()
+    return result if precise else int(result)
 
 
 class Stream:
@@ -132,12 +138,13 @@ def provider(value):
     return ' '.join(value.split()).casefold()
 
 
-def remember_report(latest, addr, name, changed, active, cloudflare):
+def remember_report(latest, addr, report):
     """Keep one tuple per address until a second provider actually reports it."""
     group = latest.get(addr)
     if group is None:
-        latest[addr] = (name, changed, active, cloudflare)
+        latest[addr] = report
         return
+    name, changed, active, cloudflare = report
     if isinstance(group, tuple) and group[0] != name:
         group = latest[addr] = {group[0]: group}
     previous = group if isinstance(group, tuple) else group.get(name)
@@ -147,8 +154,7 @@ def remember_report(latest, addr, name, changed, active, cloudflare):
         if changed == previous[1]:
             if previous[2] == active and previous[3] == cloudflare:
                 return
-            active, cloudflare = None, False
-    report = (name, changed, active, cloudflare)
+            report = (name, changed, None, False)
     if isinstance(group, tuple):
         latest[addr] = report
     else:
@@ -161,10 +167,9 @@ def parse_feed(source, now, isp='', *, preview=False):
     chosen = provider(isp)
     meta, seen, providers, latest = {}, set(), {}, {}
     names, known = {}, {}
-    # Adjacent reports often share a collection time or address. Retain
-    # just the last validated pair, even for long, mostly unique histories.
-    last_time = last_ip = None
-    cutoff = now - 86400 - MAX_AGE
+    # Keep only adjacent values. Cache size is independent of feed length.
+    last_time = last_ip = last_converted = last_report = None
+    cutoff = dt.datetime.fromtimestamp(now - 86400 - MAX_AGE, dt.timezone.utc)
     count = 0
     stream.take('{')
     while True:
@@ -198,30 +203,43 @@ def parse_feed(source, now, isp='', *, preview=False):
                         known[value] = name
                 changes = row.get('stateChanges')
                 require(isinstance(changes, list) and changes, 'Missing status history')
-                # A late-arriving report can be older than the preceding entry.
-                changed, active = -1, False
+                # Entries can arrive out of order. Parse every date, but only
+                # convert the newest instant per row to Unix time. It also
+                # bounds every other entry for the future-date check.
+                newest, active = None, False
                 for item in changes:
-                    require(isinstance(item, dict) and type(item.get('state')) is bool, 'Invalid blocking status')
+                    if not isinstance(item, dict) or type(item.get('state')) is not bool:
+                        raise Problem('Invalid blocking status')
                     raw = item.get('timestamp')
                     if last_time is None or raw != last_time:
-                        stamp = timestamp(raw, precise=True)
-                        require(stamp <= now + 300, 'Future status in feed')
+                        moment = feed_time(raw)
                         last_time = raw
-                    if stamp > changed:
-                        changed, active = stamp, item['state']
-                    elif stamp == changed and item['state'] != active:
+                    if newest is None or moment > newest:
+                        newest, active = moment, item['state']
+                    elif moment == newest and item['state'] != active:
                         # Do not let array order decide whether to route traffic.
                         # A strictly newer report can still resolve the conflict.
                         active = None
+                # Most rows are historical. Avoid converting expired dates or
+                # keeping their addresses, even if metadata follows the rows.
+                if newest < cutoff:
+                    continue
+                if newest is not last_converted:
+                    changed = newest.timestamp()
+                    require(changed <= now + 300, 'Future status in feed')
+                    last_converted = newest
                 # Status rows can repeat across pages or arrive out of order.
                 # Retain only the most recent report for each IP and ISP.
-                if changed < cutoff:
-                    continue
                 raw_ip = row.get('ip')
                 if last_ip is None or raw_ip != last_ip:
                     addr = public_host(raw_ip)
                     last_ip = raw_ip
-                remember_report(latest, addr, name, changed, active, row.get('description') == 'Cloudflare')
+                # One provider can publish the same observation for thousands
+                # of IPs at once. Share the immutable value, never the IP state.
+                report = (name, changed, active, row.get('description') == 'Cloudflare')
+                if report != last_report:
+                    last_report = report
+                remember_report(latest, addr, last_report)
             stream.take(']')
         if stream.peek() == '}':
             break
@@ -263,8 +281,9 @@ def parse_feed(source, now, isp='', *, preview=False):
         sentinels += sentinel
         confirmed += confirmations >= 3
     blocked = flags[0] if flags else (sentinels == len(SENTINELS) or confirmed >= 11)
-    selected = sorted(hosts) if blocked else []
-    result = {'updated': updated, 'blocked': blocked, 'hosts': selected, 'records': count}
+    if blocked:
+        hosts.sort()
+    result = {'updated': updated, 'blocked': blocked, 'hosts': hosts if blocked else [], 'records': count}
     if preview:
         result['providers'] = counts if blocked else dict.fromkeys(counts, 0)
     return result
@@ -362,12 +381,16 @@ def cached_feed(profile, now):
             or (hosts and not old['blocked'])
             or (etag is not None and (not isinstance(etag, str) or not ETAG.fullmatch(etag)))):
         return None
-    if hosts:
-        try:
-            if any(public_host(h) != h for h in hosts) or hosts != sorted(set(hosts)):
+    # Canonical destinations are strictly increasing. Check this in one pass
+    # without allocating a second list and a set of up to 16,384 addresses.
+    previous = ''
+    try:
+        for host in hosts:
+            if public_host(host) != host or host <= previous:
                 return None
-        except Problem:
-            return None
+            previous = host
+    except Problem:
+        return None
     return old
 
 
@@ -566,12 +589,25 @@ def label(value, fallback):
 
 def make_route(config, hosts, enabled):
     require(0 < len(hosts) <= MAX_HOSTS, 'A policy route needs at least one valid destination')
-    return route_payload(config, [public_host(addr) for addr in hosts], enabled)
+    entries = [destination(public_host(addr)) for addr in hosts]
+    return policy(config, ordered_destinations(entries), enabled)
 
 
-def route_payload(config, canonical_hosts, enabled):
-    entries = [dict(ip_or_subnet=addr, ip_version='v6' if ':' in addr else 'v4',
-                    ports=[], port_ranges=[]) for addr in sorted(canonical_hosts)]
+def destination(addr):
+    return dict(ip_or_subnet=addr, ip_version='v6' if ':' in addr else 'v4', ports=[], port_ranges=[])
+
+
+def ordered_destinations(entries):
+    entries.sort(key=lambda e: e['ip_or_subnet'])
+    previous = None
+    for entry in entries:
+        addr = entry['ip_or_subnet']
+        require(addr != previous, 'Repeated destinations in StopLiga policy')
+        previous = addr
+    return entries
+
+
+def policy(config, entries, enabled):
     targets = [{'type': 'CLIENT', 'client_mac': mac} for mac in config['clients']]
     return dict(description=NAME, enabled=enabled, network_id=config['vpn'], matching_target='IP',
                 ip_addresses=entries, target_devices=targets or [{'type': 'ALL_CLIENTS'}],
@@ -598,17 +634,20 @@ def normalize(row):
             clients.append(target['client_mac'].lower())
     entries = row.get('ip_addresses')
     require(isinstance(entries, list) and 0 < len(entries) <= MAX_HOSTS, 'Unsupported route destinations')
-    hosts = []
+    normalized = []
     for entry in entries:
         require(isinstance(entry, dict) and not entry.get('ports') and not entry.get('port_ranges'),
                 'Port-specific policies cannot be managed')
         addr = public_host(entry.get('ip_or_subnet'))
-        require(entry.get('ip_version') in (None, 'v6' if ':' in addr else 'v4'),
+        canonical = destination(addr)
+        require(entry.get('ip_version') in (None, canonical['ip_version']),
                 'Unexpected address family in StopLiga policy')
-        hosts.append(addr)
-    require(len(set(hosts)) == len(hosts) and len(set(clients)) == len(clients),
-            'Repeated clients or destinations in StopLiga policy')
-    return route_payload({'vpn': identifier(row.get('network_id')), 'clients': sorted(clients)}, hosts, row['enabled'])
+        # Reuse an incoming entry only when every field matches our payload.
+        # Never forward controller metadata or change the original list order.
+        normalized.append(entry if entry == canonical else canonical)
+    require(len(set(clients)) == len(clients), 'Repeated clients in StopLiga policy')
+    config = {'vpn': identifier(row.get('network_id')), 'clients': sorted(clients)}
+    return policy(config, ordered_destinations(normalized), row['enabled'])
 
 
 def clients(api, site):
@@ -728,6 +767,7 @@ def current(api, config, *, removing=False):
         return path, None, owner
     require(owner.get('id'), 'Unconfirmed creation. Review the disabled policy in UniFi before removing it')
     route = normalize(row)
+    del row
     signature = digest(route)
     require(signature in (owner['verified'], owner.get('pending')),
             'Policy changed outside StopLiga. Review it in UniFi before continuing')
@@ -740,7 +780,8 @@ def current(api, config, *, removing=False):
 
 def verify_write(api, config, owner):
     path, observed = find_route(api, config['site'], owner['id'])
-    signature = digest(normalize(observed))
+    observed = normalize(observed)
+    signature = digest(observed)
     require(signature == owner['pending'], 'Policy readback differs. Check the StopLiga route in UniFi')
     owner.update(verified=owner.pop('pending'), path=path)
     remember(owner)
@@ -782,7 +823,14 @@ def create(api, config, path, desired):
 def reconcile(api, config, hosts):
     path, row, owner = current(api, config)
     if hosts:
-        desired = make_route(config, hosts, True)
+        # current() has validated and normalized every address and verified
+        # the policy against the journal. Reuse those entries only on an
+        # exact match, still comparing the VPN, clients and enabled state.
+        entries = row['ip_addresses'] if row else ()
+        if len(entries) == len(hosts) and all(e['ip_or_subnet'] == h for e, h in zip(entries, hosts)):
+            desired = policy(config, entries, True)
+        else:
+            desired = make_route(config, hosts, True)
         if not owner:
             owner = create(api, config, path, desired)
     elif row and row['enabled']:
@@ -922,6 +970,18 @@ ERRORS = (OSError, EOFError, zlib.error, http.client.HTTPException, ValueError, 
           OverflowError, RecursionError)
 
 
+def completed_check(feed, now):
+    """Only coalesce a startup tick after the previous policy check finished."""
+    if not feed or not 0 <= now - feed['checked'] < STARTUP_GRACE:
+        return False
+    status = runtime_data('status.json')
+    return (status is not None and 'warning' not in status and
+            isinstance(feed.get('cycle'), str) and status.get('cycle') == feed['cycle'] and
+            status['checked'] == feed['checked'] and status.get('updated') == feed['updated'] and
+            status.get('blocked') is feed['blocked'] and type(status.get('routed')) is int and
+            status['routed'] == len(feed['hosts']))
+
+
 def sync(force=False):
     if (WORK/'removing').exists():
         return 'Removal pending. Check the policy and retry Remove configuration'
@@ -939,11 +999,14 @@ def sync(force=False):
             old = cached_feed(profile, now)
             # The worker already sleeps between checks. Only merge back-to-back
             # startup requests so a manual sync cannot skip the next full cycle.
-            if not force and old and 0 <= now - old['checked'] < STARTUP_GRACE:
+            if not force and completed_check(old, now):
                 return summary()
             feed = download(config['isp'], old)
             require(not old or feed['updated'] >= old['updated'], 'Feed timestamp moved backwards')
-            atomic(path, dict(feed, profile=profile, checked=now))
+            # Two manual checks may share a second. A crash between writing
+            # the feed and committing the policy must invalidate the old status.
+            status['cycle'] = os.urandom(8).hex()
+            atomic(path, dict(feed, profile=profile, checked=now, cycle=status['cycle']))
             hosts = feed['hosts']
             status.update(blocked=feed['blocked'], updated=feed['updated'])
         except ERRORS:

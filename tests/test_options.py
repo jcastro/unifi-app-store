@@ -472,8 +472,17 @@ class DNSChains(unittest.TestCase):
             previous=watch()
             self.assertIsNotNone(previous)
             now.return_value=119
-            self.assertIs(watch(previous),previous)
+            with patch.object(lan,'inventory',side_effect=AssertionError('unchanged table re-parsed')):
+                self.assertIs(watch(previous),previous)
             self.assertEqual(self.ipt.call_args_list,[call('nat','-S'),call('filter','-S')])
+            # Even an unrelated rule change invalidates both snapshots.
+            self.rules['OTHER']=[['-j','RETURN']]
+            with patch.object(lan,'inventory',wraps=lan.inventory) as parse:
+                updated=watch(previous)
+                self.assertEqual(parse.call_count,2)
+                self.assertEqual([x.args[0] for x in self.ipt.call_args_list if x.args[1]=='-S'],['nat','filter'])
+                self.assertNotEqual(updated[0],previous[0])
+            del self.rules['OTHER']
             now.return_value=120
             previous=watch(previous)
             self.assertIn('-C',[c.args[1] for c in self.ipt.call_args_list])
@@ -535,6 +544,20 @@ class SharedDNS(unittest.TestCase):
         with patch.object(lan,'command',return_value=lines),patch.object(lan,'probe'):
             lan.healthy(self.rows,1053)
             with self.assertRaises(ValueError):lan.healthy(self.rows,1054)
+
+    def test_listener_filter_and_old_ss_still_require_both_protocols(self):
+        lines='\n'.join(f'{p} x x x {HOST}:1053' for p in lan.PROTOS)
+        filtered=call('ss','-H','-lntu','sport','=',':1053')
+        for fallback in (False,True):
+            replies=['',RuntimeError('unsupported'),lines] if fallback else ['',lines]
+            with patch.object(lan,'command',side_effect=replies) as run,patch.object(lan,'probe') as probe:
+                lan.healthy(self.rows,1053)
+                self.assertEqual(run.call_args_list[1:],[filtered]+([call('ss','-H','-lntu')] if fallback else []))
+                self.assertEqual(probe.call_args_list,[call('127.0.0.1',1053,False),call('127.0.0.1',1053,True)])
+        with patch.object(lan,'command',side_effect=['',lines.splitlines()[0]]), \
+                patch.object(lan,'probe') as probe,self.assertRaisesRegex(ValueError,'not listening'):
+            lan.healthy(self.rows,1053)
+        probe.assert_not_called()
 
 
 

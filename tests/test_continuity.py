@@ -482,3 +482,40 @@ class ManagerUpdates(unittest.TestCase):
             self.assertEqual(up.next_delay(),2)
             (self.data/'manager-auto').unlink()
             self.assertEqual(up.next_delay(),900)
+
+    def test_idle_watcher_dispatches_only_due_channels_and_respects_pauses(self):
+        with patch.object(up.time,'time',return_value=1000) as clock:
+            self.assertEqual(up.schedule(),'manager')
+            (self.data/'autoupdate').touch()
+            self.assertEqual(up.schedule(),'both')
+            up.record(True,'no releases',up.MANAGER_LOG)
+            self.assertEqual(up.schedule(),'apps')
+            up.record(False,'retry')
+            self.assertEqual(up.schedule(),900)
+            clock.return_value=4599
+            self.assertEqual(up.schedule(),1)
+            clock.return_value=4600
+            self.assertEqual(up.schedule(),'apps')
+            up.record(True,'no releases')
+            clock.return_value=87400
+            self.assertEqual(up.schedule(),'manager')
+            for selection in ('adguard+stopliga','movistar+tailscale','movistar+stopliga'):
+                (self.current/'components').write_text(selection)
+                self.assertEqual(up.schedule(),900)
+            clock.return_value=91000
+            self.assertEqual(up.schedule(),'apps')
+            (self.data/'autoupdate').unlink()
+            self.assertEqual(up.schedule(),900)
+
+    def test_schedule_does_not_read_oversized_or_redirected_state(self):
+        record=self.data/up.MANAGER_LOG
+        record.write_text(json.dumps({'time':1,'ok':True,'summary':'a'*9000}))
+        with patch.object(up.time,'time',return_value=1000):
+            self.assertEqual(up.schedule(),'manager')
+            record.unlink()
+            up.record(True,'other channel')
+            record.symlink_to(self.data/'last-update.json')
+            self.assertEqual(up.schedule(),'manager')
+            record.unlink()
+            record.write_text('['*4000+']'*4000)
+            self.assertEqual(up.schedule(),'manager')

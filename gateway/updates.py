@@ -1,23 +1,74 @@
 #!/usr/bin/env python3
 """Update apps to stable versions independently of UniFi OS and the installer."""
 from __future__ import annotations
+import json
+from pathlib import Path
+import sys
+import time
+
+D=Path('/data/ucg-fiber')
+MANAGER_LOG='last-manager-update.json'
+
+# The idle watcher only needs the two local schedules. Keep this read-only
+# path independent of the packaging, compatibility and download modules.
+def remaining(now,entry):
+    if not isinstance(entry,dict):return 0
+    when=entry.get('time')
+    if type(when) is not int or when<0 or when>now or type(entry.get('ok')) is not bool:return 0
+    return max(0,when+(86400 if entry['ok'] else 3600)-int(now))
+
+def due(now,entry):
+    return remaining(now,entry)==0
+
+def last(name='last-update.json'):
+    path=D/name
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size>8192:return {}
+        data=json.loads(path.read_text())
+        if (isinstance(data,dict) and type(data.get('time')) is int and
+            0<=data['time']<253402300800 and type(data.get('ok')) is bool):return data
+    except (ValueError,OSError,RecursionError):pass
+    return {}
+
+def schedule():
+    """Choose due jobs without starting a gateway check for a sleeping channel."""
+    flags=[('apps','autoupdate','last-update.json')]
+    components=D/'current/components'
+    if not components.is_file() or not {'movistar','stopliga'}.intersection(components.read_text().strip().split('+')):
+        flags.append(('manager','manager-auto',MANAGER_LOG))
+    now=time.time()
+    delays={job:remaining(now,last(name)) for job,flag,name in flags if (D/flag).is_file()}
+    ready=[job for job,delay in delays.items() if not delay]
+    if ready:
+        return ready[0] if len(ready)==1 else 'both'
+    return min([900,*delays.values()])
+
+def next_delay():
+    plan=schedule()
+    # A lock or temporary failure may leave a due job pending.
+    return plan if isinstance(plan,int) else 60
+
+
+if __name__=='__main__' and sys.argv[1:] in (['schedule'],['delay']):
+    try:
+        print(schedule() if sys.argv[1]=='schedule' else next_delay())
+    except (OSError,ValueError,RecursionError):
+        sys.exit('Cannot read the update schedule.')
+    sys.exit(0)
+
+
 import errno
 import hashlib
-import json
 import os
-from pathlib import Path
 import re
 import shutil
 import stat
 import subprocess as sp
-import sys
 import tarfile
 import tempfile
-import time
 import zipfile
 from dataclasses import dataclass
 
-D=Path('/data/ucg-fiber')
 C=D/'current'
 RETIRED_FILES={'tsdns.py','tsdns.service'}
 sys.path.insert(0,str(Path(__file__).resolve().parent/'ui'))
@@ -438,27 +489,8 @@ def record(ok,message,name='last-update.json'):
     tmp.write_text(json.dumps(status))
     tmp.replace(D/name)
 
-def remaining(now,entry):
-    if not isinstance(entry,dict):return 0
-    when=entry.get('time')
-    if type(when) is not int or when<0 or when>now or type(entry.get('ok')) is not bool:return 0
-    return max(0,when+(86400 if entry['ok'] else 3600)-int(now))
-
-def due(now,entry):
-    return remaining(now,entry)==0
-
-def last(name='last-update.json'):
-    if not (D/name).exists():return {}
-    try:
-        data=json.loads((D/name).read_text())
-        if (isinstance(data,dict) and type(data.get('time')) is int and
-            0<=data['time']<253402300800 and type(data.get('ok')) is bool):return data
-    except (ValueError,OSError):pass
-    return {}
-
 REPOSITORY='jcastro/unifi-app-store'
 RELEASES='https://api.github.com/repos/'+REPOSITORY+'/releases?per_page=100'
-MANAGER_LOG='last-manager-update.json'
 
 
 def release_info(preview=False):
@@ -636,15 +668,6 @@ def manager(action,expected=None):
     if daily:record(True,message,MANAGER_LOG)
 
 
-def next_delay():
-    flags=[('autoupdate','last-update.json')]
-    components=D/'current/components'
-    if not components.is_file() or not {'movistar','stopliga'}.intersection(components.read_text().strip().split('+')):
-        flags.append(('manager-auto',MANAGER_LOG))
-    delays=[remaining(time.time(),last(name)) for flag,name in flags if (D/flag).is_file()]
-    return min([900,*delays]) or 60
-
-
 def check(action, selected=None):
     require(action in ('check','apply','daily'),'Unknown action')
     require(selected is None or (selected in NAMES and action != 'daily'), 'Unknown update target')
@@ -705,8 +728,6 @@ if __name__=='__main__':
             print(restart_scope(C,Path.cwd(),separate_dns=True))
         elif sys.argv[1]=='menu-only':
             print('yes' if menu_only(C,Path.cwd()) else 'no')
-        elif sys.argv[1]=='delay':
-            print(next_delay())
         elif sys.argv[1]=='manager-status':
             entry=last(MANAGER_LOG)
             if entry:

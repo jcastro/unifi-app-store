@@ -14,7 +14,7 @@
 
 ## Try it without a gateway
 
-Extract the [release ZIP](https://github.com/jcastro/unifi-app-store/releases/tag/v1.7.4). In that folder, run this with Python 3.9 or later installed.
+Extract the [release ZIP](https://github.com/jcastro/unifi-app-store/releases/tag/v1.7.5). In that folder, run this with Python 3.9 or later installed.
 
 ```sh
 sh setup.sh --demo-wizard

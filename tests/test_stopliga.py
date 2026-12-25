@@ -39,6 +39,31 @@ def feed(rows, **kwargs):
 
 
 class Feed(unittest.TestCase):
+    def test_same_batch_does_not_share_per_address_changes(self):
+        rows=[row(a) for a in HOSTS]
+        # A newer observation changes only one of two identical reports.
+        rows.append(row(HOSTS[0],active=False,when=NOW+.25))
+        got=sl.parse_feed(feed(rows,blocked=True),NOW,preview=True)
+        self.assertEqual(got['hosts'],HOSTS[1:])
+        self.assertEqual(got['providers'],{'DIGI':1})
+        rows.extend([row(HOSTS[1],name='Other'),row(HOSTS[0],name='Other')])
+        got=sl.parse_feed(feed(rows,blocked=True),NOW,'DIGI',preview=True)
+        self.assertEqual(got['hosts'],HOSTS[1:])
+        self.assertEqual(got['providers'],{'DIGI':1,'Other':2})
+
+    def test_newest_instant_across_timezones_and_out_of_order_history(self):
+        offset=dt.timezone(dt.timedelta(hours=2))
+        earlier=dt.datetime.fromtimestamp(NOW-.01,offset).isoformat()
+        same=dt.datetime.fromtimestamp(NOW,offset).isoformat()
+        changes=[dict(timestamp=stamp(NOW),state=True),dict(timestamp=earlier,state=False)]
+        for history in (changes,changes[::-1]):
+            entry=dict(row(),stateChanges=history)
+            self.assertEqual(sl.parse_feed(feed([entry],blocked=True),NOW)['hosts'],HOSTS[:1])
+        for raw in (same,stamp(NOW+301),None,'invalid',stamp(NOW)[:-1]):
+            for history in ([dict(timestamp=raw,state=False)]+changes,changes+[dict(timestamp=raw,state=False)]):
+                with self.subTest(raw=raw),self.assertRaises(sl.Problem):
+                    sl.parse_feed(feed([dict(row(),stateChanges=history)]),NOW)
+
     def test_repeated_isp_labels_are_parsed_once_per_feed(self):
         rows=[row(name='DIGI'),row(name=' digi ')]*20
         with patch.object(sl,'provider',wraps=sl.provider) as normalize:
@@ -330,6 +355,41 @@ class Policy(unittest.TestCase):
         self.assertIsNone(sl.saved())
         self.assertFalse(sl.binding())
 
+    def test_policy_normalization_preserves_order_on_input_and_drops_metadata(self):
+        desired=sl.make_route(SETUP,HOSTS,True)
+        source=copy.deepcopy(desired)
+        entries=source['ip_addresses']
+        entries.reverse()
+        entries[0]['extra']='controller metadata'
+        del entries[0]['ip_version']
+        before=copy.deepcopy(source)
+        self.assertEqual(sl.normalize(source),desired)
+        self.assertEqual(source,before)
+        entries.append(dict(entries[0],ip_or_subnet='2606:4700:4700:0:0:0:0:1111'))
+        with self.assertRaises(sl.Problem):
+            sl.normalize(source)
+        with self.assertRaises(sl.Problem):
+            sl.make_route(SETUP,HOSTS+HOSTS,True)
+
+    def test_verified_destinations_are_reused_without_skipping_policy_changes(self):
+        self.enable()
+        sl.sync(True)
+        config=sl.saved()['active']
+        self.api.writes.clear()
+        with patch.object(sl,'make_route',side_effect=AssertionError('copied verified destinations')):
+            self.assertFalse(sl.reconcile(self.api,config,HOSTS))
+            self.assertFalse(self.api.writes)
+            changed=dict(config,clients=[MAC],vpn='vpn2')
+            self.assertTrue(sl.reconcile(self.api,changed,HOSTS))
+        self.assertEqual(len(self.api.writes),1)
+        self.assertEqual(self.api.writes[0][0],'PUT')
+        self.assertEqual(self.api.rows[0]['network_id'],'vpn2')
+        self.assertEqual(self.api.rows[0]['target_devices'],[{'type':'CLIENT','client_mac':MAC}])
+        self.api.rows[0]['ip_addresses'][0]['ports']=[443]
+        with self.assertRaises(sl.Problem):
+            sl.reconcile(self.api,changed,HOSTS)
+        self.assertEqual(len(self.api.writes),1)
+
     def test_manual_check_does_not_skip_the_next_scheduled_check(self):
         self.enable()
         start = int(sl.time.time())
@@ -345,6 +405,30 @@ class Policy(unittest.TestCase):
             self.assertEqual(sl.download.call_count, 2)
             self.assertFalse(self.api.rows[0]['enabled'])
 
+    def test_interruption_after_fetch_cannot_skip_next_reconciliation(self):
+        self.enable()
+        with patch.object(sl.time, 'time', return_value=self.payload['updated']):
+            sl.sync(True)
+            self.payload.update(blocked=False, hosts=[])
+            # The prior success and interrupted check can share a timestamp.
+            with patch.object(sl,'reconcile',side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    sl.sync(True)
+            self.assertTrue(self.api.rows[0]['enabled'])
+            self.assertIn('policy off',sl.sync())
+            self.assertFalse(self.api.rows[0]['enabled'])
+
+    def test_missing_status_or_failed_check_cannot_suppress_a_retry(self):
+        self.enable()
+        with patch.object(sl.time,'time',return_value=self.payload['updated']):
+            self.api.connected=False
+            self.assertIn('Routing off',sl.sync(True))
+            self.api.connected=True
+            self.assertIn('policy active',sl.sync())
+            (sl.RUN/'status.json').unlink()
+            self.assertIn('policy active',sl.sync())
+            self.assertEqual(sl.download.call_count,3)
+
     def test_unreadable_runtime_cache_is_rebuilt_from_the_source(self):
         self.enable()
         sl.sync(True)
@@ -352,6 +436,8 @@ class Policy(unittest.TestCase):
         original=sl.read(path)
         for blob in ('{', '[1]', 'null', '[]', '{}', '[[['*800,
                      json.dumps(dict(original,hosts=['192.168.1.1'])),
+                     json.dumps(dict(original,hosts=HOSTS[::-1])),
+                     json.dumps(dict(original,hosts=HOSTS[:1]*2)),
                      json.dumps(dict(original,blocked=False)),
                      json.dumps(dict(original,checked='yesterday')),
                      json.dumps(dict(original,updated=original['updated']+10000)),

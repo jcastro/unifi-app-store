@@ -56,7 +56,7 @@ Use Python 3.9 or later. Before tagging a release, run the Mac tests locally.
 bash ci/check-mac.sh
 ```
 
-This tests a temporary copy of the last commit. Uncommitted edits are excluded. To check a published version, pass its tag, for example `bash ci/check-mac.sh v1.7.4`. The command does not push code or contact a gateway.
+This tests a temporary copy of the last commit. Uncommitted edits are excluded. To check a published version, pass its tag, for example `bash ci/check-mac.sh v1.7.5`. The command does not push code or contact a gateway.
 
 For the full set of packaging checks, use a clean checkout.
 

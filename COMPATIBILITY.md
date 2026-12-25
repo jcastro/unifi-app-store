@@ -1,4 +1,4 @@
-# Gateway compatibility · 1.7.4
+# Gateway compatibility · 1.7.5
 
 The installer checks each gateway’s capabilities before making changes.
 
