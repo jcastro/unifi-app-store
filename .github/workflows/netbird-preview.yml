@@ -1,0 +1,43 @@
+name: NetBird preview
+
+on:
+  push:
+    tags: ['netbird-v0.1.0-beta.1']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: netbird-preview-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    if: github.repository == 'jcastro/unifi-app-store' && github.ref == 'refs/tags/netbird-v0.1.0-beta.1' && github.event.deleted == false
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the temporary client from the pinned upstream archive
+        run: |
+          set -euo pipefail
+          curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 120 --max-filesize 18000000 \
+            -o "$RUNNER_TEMP/netbird.tar.gz" https://github.com/netbirdio/netbird/releases/download/v0.86.1/netbird_0.86.1_linux_arm64.tar.gz
+          python3 -IB preview/netbird/build.py "$RUNNER_TEMP/netbird.tar.gz" dist
+      - name: Verify the launcher, archive, sandbox and update channels
+        env:
+          NETBIRD_PREVIEW_ZIP: dist/UniFi-NetBird-0.1.0-beta.1.zip
+        run: |
+          set -euo pipefail
+          bash -n preview/netbird/install.sh
+          bash -n preview/netbird/publish.sh
+          python3 -IB preview/netbird/test_preview.py -v
+          (cd dist && sha256sum --quiet -c *.zip.sha256)
+      - name: Publish only the NetBird pre-release and verify both assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash preview/netbird/publish.sh
