@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.8.24](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.24) · 2027-01-01
+
+**WireGuard DNS with UniFi Honeypot**
+
+- AdGuard Home can now filter WireGuard clients when UniFi Honeypot uses separate addresses. The store checks the nested rules and leaves UniFi's firewall in place.
+- The DNS supervisor notices changes inside the Honeypot chain. If an address conflicts with a tunnel or the resolver, it withdraws the affected redirects and restores them when the conflict clears.
+- The setup check recognizes logging, client restrictions and rules for unrelated interfaces or services. It still requires a supported VPN-to-gateway policy. For an unknown rule, the message identifies its chain and position without exposing addresses.
+
+Updating from 1.8.23 refreshes the DNS supervisor where installed. It keeps existing app settings and leaves WireGuard DNS off unless you select a server.
+
 ## [1.8.23](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.23) · 2027-01-01
 
 **DNS recovery and safer routing changes**

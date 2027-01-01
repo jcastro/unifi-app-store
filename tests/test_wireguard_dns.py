@@ -1,6 +1,7 @@
 """Offline IPv4 WireGuard server tests with synthetic links, rules and AdGuard data."""
 import base64
 from contextlib import redirect_stdout
+from copy import deepcopy
 import io
 import ipaddress
 import json
@@ -10,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from gateway import lan
+from gateway import lan, movistar
 
 
 PRIMARY = '10.86.0.1'
@@ -349,6 +350,264 @@ class Selection(WireGuardCase):
         _, rules = lan.wg_rules(self.row, PORT, ['127.0.0.1', PRIMARY])
         self.fw.nat['PREROUTING'].append(list(rules[0][3:]))
         self.assertFalse(lan.wg_report()['servers'][0]['available'])
+        self.assertFalse(self.fw.changes)
+
+
+class InputPolicy(WireGuardCase):
+    chains = ('INPUT', 'UBIOS_INPUT_JUMP', lan.WG_ZONE)
+
+    def honeypot(self):
+        destination = '10.86.0.17/32'
+        self.fw.filter.update({
+            'UBIOS_INPUT_JUMP': [['-j', 'UBIOS_HONEYPOT_FILTER'], ['-j', 'UBIOS_DNS_PBR_JUMP'],
+                                 ['-j', lan.HOOK]],
+            'UBIOS_HONEYPOT_FILTER': [['-j', 'HONEYPOT_INPUT']],
+            'HONEYPOT_INPUT': [
+                ['-d', destination, '-p', 'udp', '-m', 'udp', '--dport', '53', '-j', 'ACCEPT'],
+                ['-d', destination, '-p', 'tcp', '-m', 'multiport', '--dports',
+                 '23,21,1433,25,110,8000,2222,445', '-j', 'ACCEPT'],
+                ['-d', destination, '-j', 'DROP'],
+            ],
+        })
+        self.fw.nat.update({
+            'UBIOS_PREROUTING_JUMP': [['-j', 'UBIOS_HONEYPOT_NAT']],
+            'UBIOS_HONEYPOT_NAT': [['-j', 'HONEYPOT_PREROUTING']],
+            'HONEYPOT_PREROUTING': [
+                ['-d', destination, '-p', 'tcp', '-m', 'tcp', '--dport', port,
+                 '-j', 'DNAT', '--to-destination', '10.86.0.17:' + translated]
+                for port, translated in (('22', '2222'), ('80', '8000'))
+            ],
+        })
+
+    def test_native_honeypot_is_preserved_including_its_own_dns_listener(self):
+        self.honeypot()
+        original = deepcopy((self.fw.filter, self.fw.nat))
+        server, = json.loads(self.cli('info'))['servers']
+        self.assertTrue(server['available'], server['reason'])
+        self.assertFalse(self.fw.changes)
+        self.start()
+        self.assertEqual(len(self.fw.redirects), 2)
+        self.cli('clear')
+        self.assertEqual((self.fw.filter, self.fw.nat), original)
+
+    def test_child_only_honeypot_changes_invalidate_a_warm_watcher(self):
+        self.honeypot()
+        rows = [self.row]
+        state = self.start()
+        guards = deepcopy(self.fw.guards)
+        for rule in self.fw.filter['HONEYPOT_INPUT']:
+            for dest in (SERVER, PRIMARY):
+                with self.subTest(rule=rule, dest=dest):
+                    state = lan.wg_watch(rows, state, True)
+                    self.assertIs(lan.wg_watch(rows, state, True), state)
+                    original = rule[1]
+                    rule[1] = dest + '/32'
+                    state = lan.wg_watch(rows, state, True)
+                    self.assertFalse(state[2] or self.fw.redirects)
+                    self.assertEqual(self.fw.guards, guards)
+                    rule[1] = original
+                    state = lan.wg_watch(rows, state, True)
+                    self.assertEqual(len(self.fw.redirects), 2)
+        self.assertFalse(any('ACCEPT' in rule for _, _, rule in self.fw.changes))
+
+    def test_missing_ambiguous_or_overlapping_honeypot_is_unavailable(self):
+        self.honeypot()
+        for chain, rules in (
+            ('UBIOS_HONEYPOT_FILTER', []),
+            ('UBIOS_HONEYPOT_FILTER', [['-j', 'OTHER']]),
+            ('UBIOS_HONEYPOT_FILTER', [['-j', 'HONEYPOT_INPUT'], ['-j', 'DROP']]),
+            ('HONEYPOT_INPUT', []),
+            ('HONEYPOT_INPUT', [['-j', 'DROP']]),
+            ('HONEYPOT_INPUT', [['!', '-d', '10.86.0.17/32', '-j', 'DROP']]),
+            ('HONEYPOT_INPUT', [['-d', '10.86.0.16/28', '-j', 'DROP']]),
+            ('HONEYPOT_INPUT', [['-d', '10.97.1.9/32', '-j', 'DROP']]),
+            ('HONEYPOT_INPUT', [['-d', '10.86.0.17/32', '-j', 'OTHER']]),
+            ('HONEYPOT_INPUT', [['-d', 'unknown', '-j', 'DROP']]),
+        ):
+            with self.subTest(chain=chain, rules=rules), patch.dict(self.fw.filter, {chain: rules}):
+                row, = json.loads(self.cli('info'))['servers']
+                self.assertFalse(row['available'])
+                self.assertIn('input policy', row['reason'])
+                self.assertNotIn('10.', row['reason'])
+        self.assertFalse(self.fw.changes)
+
+    def test_native_dns_translation_still_takes_priority_under_honeypot(self):
+        self.honeypot()
+        rule = ['-d', SERVER + '/32', '-p', 'udp', '-m', 'udp', '--dport', '53',
+                '-j', 'DNAT', '--to-destination', '10.86.0.17:53']
+        state = self.start()
+        self.fw.nat['HONEYPOT_PREROUTING'].append(rule)
+        state = lan.wg_watch([self.row], state, True)
+        self.assertFalse(self.fw.redirects or state[2])
+        self.assertEqual(self.fw.nat['HONEYPOT_PREROUTING'].pop(), rule)
+        lan.wg_watch([self.row], state, True)
+        self.assertEqual(len(self.fw.redirects), 2)
+
+    def test_zone_logging_options_do_not_replace_a_real_grant(self):
+        hooks = self.fw.filter[lan.HOOK]
+        hooks.insert(0, shlex.split('-j NFLOG --nflog-group 12 --nflog-prefix "Zone counter"'))
+        hooks.insert(1, shlex.split('-i wgsrv+ -j LOG --log-prefix "WireGuard"'))
+        hooks.insert(2, shlex.split('! -d 224.0.0.0/4 -i br8 -m set --match-set UBIOS_guard src -j DROP'))
+        row, = json.loads(self.cli('info'))['servers']
+        self.assertTrue(row['available'], row['reason'])
+        for rule in ('! -i br8 -j OTHER', '! -d 224.0.0.0/4 -i wgsrv+ -j OTHER',
+                     '-i wgsrv+ -j UNKNOWN', '-j RETURN'):
+            with self.subTest(rule=rule), patch.dict(self.fw.filter, {lan.HOOK: [*hooks, shlex.split(rule)]}):
+                row, = json.loads(self.cli('info'))['servers']
+                self.assertFalse(row['available'])
+        hooks.pop()
+        row, = json.loads(self.cli('info'))['servers']
+        self.assertFalse(row['available'])
+        self.assertFalse(self.fw.changes)
+
+    def test_native_observers_and_unrelated_traffic_leave_dns_available(self):
+        examples = (
+            '-j LOG --log-prefix "VPN input " --log-level 6',
+            '-j NFLOG --nflog-prefix "-j"',
+            '-j LOG --log-prefix "-g"',
+            '-m limit --limit 3/min --limit-burst 4 -j NFLOG --nflog-group 4 --nflog-prefix "Client log"',
+            '-i lo -j ACCEPT',
+            '-p udp -m udp --sport 68 --dport 67 -j ACCEPT',
+            '-p icmp -m icmp --icmp-type 8 -j ACCEPT',
+            '-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT',
+            '-m state --state RELATED,ESTABLISHED -j ACCEPT',
+            '-s 10.97.1.15/32 -j REJECT --reject-with icmp-port-unreachable',
+            '-m set --match-set UBIOS_quarantine src -j DROP',
+            '! -d 224.0.0.0/4 -m set --match-set UBIOS_guard src -j DROP',
+            '-i wgsrv2 -j SECOND_VPN',
+            '-s 10.97.1.0/24 -d 10.86.0.1/32 -i br+ -j OTHER_ZONE',
+            '! -d 224.0.0.0/4 -i br8 -m set --match-set UBIOS_guard src -j DROP',
+            '! -s 10.86.0.0/24 ! -d 224.0.0.0/4 -i br8 -j OTHER_ZONE',
+            '-s 10.97.1.0/24 -d 10.86.0.1/32 -i wan-mstv -j UAS2I_0123456789abcdef',
+        )
+        for chain in self.chains:
+            for text in examples:
+                with self.subTest(chain=chain, rule=text):
+                    rules = self.fw.filter[chain]
+                    with patch.dict(self.fw.filter, {chain: [shlex.split(text), *rules]}):
+                        row, = json.loads(self.cli('info'))['servers']
+                        self.assertTrue(row['available'], row['reason'])
+        self.assertFalse(self.fw.changes)
+        self.retire.assert_not_called()
+
+    def test_movistar_hooks_and_client_blocks_survive_activation_and_cleanup(self):
+        # Exercise the actual generated INPUT hooks, including their ownership tags.
+        for device in (movistar.TV, movistar.VOICE):
+            marker = movistar.MARK + str(movistar.TAGS[device]) + '-0123456789abcdef'
+            prefix = movistar.IPT + ['-t', 'filter', '-I', 'INPUT']
+            hook, = [cmd[len(prefix):] for cmd in movistar.forwarding(device, {'lans': {}}, marker)
+                     if cmd[:len(prefix)] == prefix]
+            self.fw.filter['INPUT'].insert(0, hook)
+        self.fw.filter['UBIOS_INPUT_JUMP'][:0] = [
+            ['-m', 'conntrack', '--ctstate', 'RELATED,ESTABLISHED', '-j', 'ACCEPT'],
+            ['-j', 'UBIOS_DNS_PBR_JUMP'],
+        ]
+        self.fw.filter[lan.WG_ZONE][:0] = [
+            ['-j', 'NFLOG', '--nflog-prefix', 'Quarantine'],
+            ['!', '-d', '224.0.0.0/4', '-m', 'set', '--match-set', 'UBIOS_guard', 'src', '-j', 'DROP'],
+            ['-s', '10.97.1.7/32', '-j', 'DROP'],
+        ]
+        before = deepcopy((self.fw.filter, self.fw.nat))
+        report = json.loads(self.cli('info'))
+        self.assertTrue(report['servers'][0]['available'], report['servers'][0]['reason'])
+        self.assertEqual(json.loads(self.cli('plan', report['revision'], self.row['id'])), [self.row])
+        self.start()
+        self.cli('verify', self.row['id'])
+        self.assertEqual(len(self.fw.redirects), 2)
+        self.cli('clear')
+        self.assertEqual((self.fw.filter, self.fw.nat), before)
+        for table, _, rule in self.fw.changes:
+            self.assertTrue(lan.ipv6_label(rule).startswith('ucgfw-'))
+            self.assertEqual(rule[rule.index('-j') + 1], 'DROP' if table == 'filter' else 'DNAT')
+
+    def test_uncertain_or_translation_dependent_rules_still_stop_selection(self):
+        examples = (
+            '-i wg+ -j CUSTOM', '-i wgsrv1+ -j CUSTOM', '-i wgsrv1 -j CUSTOM',
+            '-s 10.97.1.0/24 -d 10.86.0.1/32 -i wgsrv+ -j UAS2I_0123456789abcdef',
+            '! -i wan-mstv -j UAS2I_0123456789abcdef',
+            '! -d 224.0.0.0/4 ! -i br8 -j OTHER_ZONE',
+            '! -d 10.86.0.1/32 -m set --match-set UBIOS_guard src -j DROP',
+            '-p tcp -m tcp ! --dport 53 -j ACCEPT',
+            '-p udp -m udp --dport 53 -j ACCEPT',
+            '-p tcp -m multiport --dports 53 -j ACCEPT',
+            f'-p udp -m udp --dport {PORT} -j ACCEPT',
+            f'-p tcp -m multiport --dports 443,{PORT} -j ACCEPT',
+            f'-d {PRIMARY}/32 -j ACCEPT',
+            '-m conntrack --ctstate DNAT -j ACCEPT',
+            '-m conntrack --ctstate ESTABLISHED,SNAT -j ACCEPT',
+            '-m mark --mark 0x10/0x10 -j ACCEPT',
+            '-j UNKNOWN', '-j UAS2I_0123456789abcdef', '-j RETURN',
+            '-p udp -m udp --dport 53 -j DROP',
+            f'-p tcp -m tcp --dport {PORT} -j REJECT',
+        )
+        for chain in self.chains:
+            for text in examples:
+                with self.subTest(chain=chain, rule=text):
+                    rules = self.fw.filter[chain]
+                    with patch.dict(self.fw.filter, {chain: [shlex.split(text), *rules]}):
+                        report = json.loads(self.cli('info'))
+                        row, = report['servers']
+                        self.assertFalse(row['available'] or row['active'])
+                        with self.assertRaises(ValueError):
+                            self.cli('plan', report['revision'], self.row['id'])
+        self.assertFalse(self.fw.changes)
+        self.retire.assert_not_called()
+
+    def test_running_watcher_withdraws_redirects_when_a_native_rule_changes(self):
+        self.fw.add_server()
+        rows = lan.wg_inventory()
+        state = self.start(rows)
+        guards = deepcopy(self.fw.guards)
+        for chain in self.chains:
+            with self.subTest(chain=chain):
+                rules = self.fw.filter[chain]
+                dhcp = ['-p', 'udp', '-m', 'udp', '--dport', '67', '-j', 'ACCEPT']
+                jump = ['-s', '10.97.0.0/16', '-i', 'wgsrv1', '-j', 'FIRST_VPN']
+                deny = ['-p', 'udp', '-m', 'udp', '--dport', '53', '-j', 'REJECT']
+                with patch.dict(self.fw.filter, {chain: [*rules[:-1], dhcp, rules[-1]]}):
+                    state = lan.wg_watch(rows, state, True)
+                    self.assertEqual(len(self.fw.redirects), 4)
+                    self.fw.filter[chain][-2] = jump
+                    state = lan.wg_watch(rows, state, True)
+                    self.assertEqual(state[2], {rows[1]['id']})
+                    self.assertEqual(len(self.fw.redirects), 2)
+                    self.assertTrue(all('wgsrv2' in r for r in self.fw.redirects))
+                    self.fw.filter[chain][-2] = deny.copy()
+                    state = lan.wg_watch(rows, state, True)
+                    self.assertFalse(state[2] or self.fw.redirects)
+                    self.assertEqual(self.fw.guards, guards)
+                    self.assertEqual(self.fw.filter[chain][-2], deny)
+                state = lan.wg_watch(rows, state, True)
+                self.assertEqual(len(self.fw.redirects), 4)
+        self.assertFalse(any('ACCEPT' in rule for _, _, rule in self.fw.changes))
+
+    def test_safe_exceptions_never_replace_a_native_vpn_grant(self):
+        self.fw.filter[lan.WG_ZONE] = [
+            ['-m', 'conntrack', '--ctstate', 'ESTABLISHED,RELATED', '-j', 'ACCEPT'],
+            ['-p', 'icmp', '-j', 'ACCEPT'], ['-i', 'lo', '-j', 'ACCEPT'],
+            ['-j', 'LOG', '--log-level', '4'],
+        ]
+        row, = json.loads(self.cli('info'))['servers']
+        self.assertFalse(row['available'])
+        self.assertFalse(self.fw.changes)
+
+    def test_rejection_identifies_the_first_rule_without_disclosing_its_contents(self):
+        first = ['-s', '10.97.1.47/32', '-j', 'DROP']
+        bad = ['-s', '10.97.1.9/32', '-d', PRIMARY + '/32', '-i', 'wgsrv1',
+               '-m', 'set', '--match-set', 'UBIOS_personal', 'src',
+               '-m', 'comment', '--comment', 'Private office', '-j', 'PRIVATE_POLICY']
+        for chain in self.chains:
+            with self.subTest(chain=chain):
+                rules = [first, bad, ['-j', 'RETURN'], *self.fw.filter[chain]]
+                with patch.dict(self.fw.filter, {chain: rules}):
+                    row, = json.loads(self.cli('info'))['servers']
+                    self.assertFalse(row['available'])
+                    reason = row['reason']
+                    self.assertIn(chain + ' rule 2', reason)
+                    self.assertTrue(reason.isprintable())
+                    self.assertLessEqual(len(reason), 256)
+                    for private in ('10.97.', PRIMARY, 'wgsrv1', 'personal', 'office', 'private_policy'):
+                        self.assertNotIn(private.lower(), reason.lower())
         self.assertFalse(self.fw.changes)
 
 

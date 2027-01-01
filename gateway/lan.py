@@ -1289,15 +1289,17 @@ def native_nat_conflict(paths,dev,addr):
 
 
 def input_path(entries,*,vpn=False,scope=None):
-    # UniFi's native pre-hooks retain priority, including DNS policy routing.
-    # Only the tagged restrictive listener guards are allowed ahead of them.
+    # Native pre-hooks retain priority. Inspect VPN exceptions on the same
+    # snapshot as the zone and listener guards, without moving any permits.
     path='INPUT'
     for parent,target in (('INPUT','UBIOS_INPUT_JUMP'),('UBIOS_INPUT_JUMP',HOOK)):
         if path==HOOK:
             break
+        position=0
         for item in entries:
             if item[:2]!=['-A',parent]:
                 continue
+            position+=1
             rule=rules('filter',parent,[item])[0]
             if rule==['-j',target] or rule==['-j',HOOK]:
                 path=rule[-1]
@@ -1307,10 +1309,14 @@ def input_path(entries,*,vpn=False,scope=None):
                                   re.fullmatch(r'ucgfw-[idgpx][0-9a-f]{16}-[0-9.]{7,15}' if vpn
                                                else 'ucgf6-[isdp][0-9a-f]{16}',ipv6_label(item))):
                 continue
-            if vpn and scope and (wg_source_deny(rule,scope[0]) or
-                    all(dns_deny_effect(rule,p,scope) for p in PROTOS)):continue
-            require(parent=='UBIOS_INPUT_JUMP' and rule==['-j','UBIOS_DNS_PBR_JUMP'],
-                    'Unsupported VPN input policy' if vpn else 'Unsupported IPv6 input policy')
+            if parent=='UBIOS_INPUT_JUMP' and rule==['-j','UBIOS_DNS_PBR_JUMP']:continue
+            if vpn:
+                if scope and parent=='UBIOS_INPUT_JUMP' and rule==['-j',WG_HONEYPOT]:
+                    wg_honeypot(entries,scope)
+                    continue
+                if scope and wg_policy_safe(rule,scope):continue
+                raise wg_policy_error(parent,position,rule)
+            raise ValueError('Unsupported IPv6 input policy')
         else:
             raise ValueError('Missing UniFi VPN input path' if vpn else 'Missing UniFi IPv6 input path')
 
@@ -3311,6 +3317,8 @@ def ipv6_worker(parent_net):
 # lan.py so an installed manager can upgrade its existing offline template.
 WG_SERVER=re.compile(r'wgsrv[0-9]{1,10}')
 WG_ZONE='UBIOS_VPN_LOCAL_USER'
+WG_HONEYPOT='UBIOS_HONEYPOT_FILTER'
+WG_DECOY='HONEYPOT_INPUT'
 
 
 def wg_address(value):
@@ -3407,6 +3415,10 @@ def wg_inventory():
 
 def wg_filter(listing):
     prefixes=('-A '+HOOK+' ','-A '+WG_ZONE+' ','-A INPUT ','-A UBIOS_INPUT_JUMP ')
+    # Include the child rules in the watchdog fingerprint. Their destinations
+    # can change while every parent jump remains identical.
+    if '-A '+WG_HONEYPOT+' ' in listing:
+        prefixes+=('-A '+WG_HONEYPOT+' ','-A '+WG_DECOY+' ')
     return [tokens(line) for line in listing.splitlines() if line.startswith(prefixes)]
 
 
@@ -3445,6 +3457,78 @@ def wg_source_deny(rule,dev):
     return True
 
 
+def wg_policy_error(chain,position,rule):
+    # Only fixed chain names, an ordinal and generic match types leave the gateway.
+    title=('Check the VPN to Gateway DNS policy in UniFi' if chain==WG_ZONE
+           else 'Unsupported VPN input policy')
+    action=rule[rule.index('-j')+1:][:1] if '-j' in rule else []
+    label=action[0] if action and action[0] in ('DROP','REJECT','ACCEPT','RETURN') else 'other'
+    return ValueError(f'{title} · {chain} rule {position} ({label}, {policy_hint(rule)})')
+
+
+def wg_honeypot(entries,scope):
+    """Prove that the native honeypot cannot match either DNS destination."""
+    links=rules('filter',WG_HONEYPOT,entries)
+    if links!=[['-j',WG_DECOY]]:
+        raise ValueError('Unsupported VPN input policy · Check the UniFi Honeypot chain.')
+    children=rules('filter',WG_DECOY,entries)
+    require(children,'Unsupported VPN input policy · UniFi Honeypot rules are missing.')
+    _,source,_,target,_=scope
+    for pos,rule in enumerate(children,1):
+        # A narrower service port is not enough. Each rule must be limited
+        # to one other address, including the final catch-all DROP.
+        if (len(rule)>=4 and rule[0]=='-d' and rule[-2]=='-j'
+                and rule[-1] in ('ACCEPT','DROP') and '!' not in rule):
+            try:dest=ip.IPv4Network(rule[1])
+            except ValueError:pass
+            else:
+                # The original server address belongs to the tunnel subnet.
+                if (dest.prefixlen==32 and dest.network_address not in source and target not in dest
+                        and all(dns_match_effect(rule[:-2],p,scope,permit=True)=='unrelated'
+                                for p in PROTOS)):
+                    continue
+        raise wg_policy_error(WG_DECOY,pos,rule)
+
+
+def wg_other_interface(rule,dev):
+    """Only trust a positive ingress selector in the native rule prefix."""
+    if rule.count('-i')!=1:return False
+    # iptables prints source and destination selectors ahead of the interface.
+    # An inverted address does not invert a later interface selector.
+    i=0
+    try:
+        for field in ('-s','-d'):
+            start=i+int(rule[i]=='!')
+            if rule[start]==field:
+                ip.IPv4Network(rule[start+1])
+                i=start+2
+    except (ValueError,IndexError):return False
+    if len(rule)<i+4 or rule[i]!='-i':return False
+    pattern=rule[i+1]
+    if not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}\+?',pattern):return False
+    return not (dev.startswith(pattern[:-1]) if pattern.endswith('+') else dev==pattern)
+
+
+def wg_observer(rule):
+    """LOG and NFLOG may include options after the jump."""
+    if '-j' not in rule:return False
+    index=rule.index('-j')
+    return '-g' not in rule[:index] and rule[index+1:index+2] in (['LOG'],['NFLOG'])
+
+
+def wg_policy_safe(rule,scope):
+    """Keep the original rule in place. Never use an exception as the zone grant."""
+    if wg_other_interface(rule,scope[0]) or wg_observer(rule):return True
+    if rule.count('-j')!=1 or '-g' in rule:return False
+    action=rule[rule.index('-j')+1:]
+    if action==['ACCEPT']:
+        match=rule[:-2]
+        if (len(match)==4 and match[:3] in (['-m','conntrack','--ctstate'],['-m','state','--state'])
+                and match[3] in ('ESTABLISHED,RELATED','RELATED,ESTABLISHED')):return True
+        return all(dns_match_effect(match,p,scope,permit=True)=='unrelated' for p in PROTOS)
+    return wg_source_deny(rule,scope[0]) or all(dns_deny_effect(rule,p,scope) for p in PROTOS)
+
+
 def wg_ready(row,port,target,firewall,sockets):
     dev=row['dev']
     a=wg_address(row['addr'])
@@ -3457,22 +3541,15 @@ def wg_ready(row,port,target,firewall,sockets):
     input_path(entries,vpn=True,scope=scope)
     hooks=[]
     for rule in rules('filter',HOOK,entries):
-        if rule[-2:] in (['-j','LOG'],['-j','NFLOG']):continue
-        if len(rule)>=2 and rule[0]=='-i':
-            pattern=rule[1]
-            if not (dev.startswith(pattern[:-1]) if pattern.endswith('+') else dev==pattern):
-                continue
+        if wg_observer(rule) or wg_other_interface(rule,dev):continue
         hooks.append(rule)
     require(len(hooks)==1 and hooks[0] in (['-i',dev,'-j',WG_ZONE],['-i','wgsrv+','-j',WG_ZONE]),
             'Check the UniFi WireGuard server zone.')
     # Never widen the VPN-to-gateway policy. Even a specific port-53 grant
     # does not authorize an extra ACCEPT for a different destination.
-    for rule in rules('filter',WG_ZONE,entries):
+    for pos,rule in enumerate(rules('filter',WG_ZONE,entries),1):
         if rule==['-j','ACCEPT']:break
-        if '-j' in rule and rule[rule.index('-j')+1:][:1] in (['LOG'],['NFLOG']):continue
-        if wg_source_deny(rule,dev):continue
-        if ('DROP' in rule or 'REJECT' in rule) and all(dns_deny_effect(rule,p,scope) for p in PROTOS):continue
-        raise ValueError('Check the VPN to Gateway DNS policy in UniFi.')
+        if not wg_policy_safe(rule,scope):raise wg_policy_error(WG_ZONE,pos,rule)
     else:raise ValueError('Missing UniFi VPN to Gateway permission.')
     require(not native_nat_conflict(native,dev,a),'UniFi already has a DNS rule for this VPN.')
     paths=rules('nat','PREROUTING',order)

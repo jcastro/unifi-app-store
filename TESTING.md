@@ -22,6 +22,8 @@ On an isolated network, check that a second server stays unchanged, that direct 
 
 Take one tunnel down without removing its address. Confirm that only its redirects disappear and that they return when the same interface comes back up. Remove only the test TCP redirect and verify that the existing UDP flow still works during repair. Never run these fault tests on a production interface.
 
+In the isolated fixture, include a separate Honeypot address with UDP DNS and TCP port translations. Change only a nested destination to the tunnel address. Check that the supervisor withdraws the affected redirects and restores them when the address is corrected. Verify that client blocks, logging and the original translations stay intact.
+
 ## Checking an upgrade
 
 Check the app list, update preference and running services before and after the upgrade. A menu-only update should keep unchanged services running. The local suite also checks interrupted downloads, damaged schedule files, large release notes, altered staged files and older menus.
