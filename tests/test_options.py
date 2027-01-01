@@ -386,6 +386,86 @@ class DNSChains(unittest.TestCase):
             self.fail(op)
         return ""
 
+    def scoped_networks(self):
+        zone='UBIOS_LAN_LOCAL_USER'
+        row=dict(dev='br0',addr='10.24.0.1/24',src='10.24.0.0/24',zone=zone)
+        self.rules[lan.HOOK]=[['-i','br0','-j',zone]]
+        groups={}
+        policy=[]
+        for i,action,net in [(1,'ACCEPT',20),(2,'DROP',20),(3,'DROP',30),(4,'DROP',30)]:
+            name=f'UBIOS_policy_src_net_{i}'
+            child=f'UBIOS4policy_src_net_{i}'
+            groups[name]=('list:set',[child,f'UBIOS6policy_src_net_{i}'])
+            groups[child]=('hash:net',[f'10.24.{net}.0/24'])
+            rule=f'-m set --match-set {name} src'
+            if i in (1,4):rule+=f' -m set --match-set UBIOS_fw_group_{i} dst'
+            rule+=' -m set --match-set UBIOS_fw_group_5 dst'
+            policy.extend([rule.split()+['-j','NFLOG'],rule.split()+['-j',action]])
+        self.rules[zone]=policy+[['-j','ACCEPT']]
+        def metadata(cmd,op,name,*opts):
+            if op=='save':
+                self.assertEqual(name,'UBIOS_fw_group_5')
+                return f'create {name} list:set size 8\nadd {name} gw4\nadd {name} gw6\n'
+            self.assertEqual((cmd,op),('ipset','list'))
+            if name in ('gw4','gw6'):return f'Name: {name}\nType: hash:net\n'
+            if name=='UBIOS_fw_group_5':return f'Name: {name}\nType: list:set\nNumber of entries: 2\n'
+            if name.startswith('UBIOS_fw_group_'):return f'Name: {name}\nType: bitmap:port\nHeader: range 0-65535\n'
+            kind,members=groups[name]
+            head=f'Name: {name}\nType: {kind}\nNumber of entries: {len(members)}\n'
+            return head if opts==('-terse',) else head+'Members:\n'+'\n'.join(members)+'\n'
+        p=patch.object(lan,'command',side_effect=metadata)
+        p.start()
+        self.addCleanup(p.stop)
+        return row,groups,dict(live=[(row['dev'],row['addr'])])
+
+    def test_disjoint_network_policies_stay_native_on_both_dns_hooks(self):
+        row,groups,kw=self.scoped_networks()
+        before=self.iptables('filter','-S')
+        lan.check_policy([row],1053,**kw)
+        self.assertEqual(before,self.iptables('filter','-S'))
+        lan.check_policy([row],1053,apply=True,**kw)
+        lan.check_policy([row],1053,verify=True,**kw)
+        hooks=self.rules['PREROUTING'][1:]
+        self.assertEqual(len(hooks),2)
+        for hook in hooks:
+            for rule in (hook,self.rules[hook[-1]][0]):
+                self.assertEqual(rule.count('--match-set'),2)
+                for i in (1,4):
+                    self.assertIn(f'-m set ! --match-set UBIOS_policy_src_net_{i} src',' '.join(rule))
+        self.assertFalse(any(name.startswith('UCGF_ACL_') for name in self.rules))
+        cached=lan.check_policy([row],1053,apply=True,**kw)
+        groups['UBIOS4policy_src_net_4'][1].append('10.24.0.64/26')
+        with self.assertRaisesRegex(ValueError,'rule 8'):
+            lan.check_policy([row],1053,apply=True,previous=cached,**kw)
+        # A partial removal and a lost controller policy must not strand a child.
+        self.rules['PREROUTING'].remove(hooks[0])
+        self.rules[row['zone']]=[['-j','ACCEPT']]
+        groups.clear()
+        lan.clean([row],1053)
+        self.assertFalse(any(name.startswith('UCGF_') for name in self.rules))
+        self.assertEqual(self.rules['PREROUTING'],[['-j','UBIOS_PREROUTING_JUMP']])
+
+    def test_network_policy_requires_complete_unambiguous_metadata(self):
+        row,groups,kw=self.scoped_networks()
+        before=self.iptables('filter','-S')
+        for key,kind,members in [
+                ('UBIOS_policy_src_net_4','list:set',['unexpected']),
+                ('UBIOS4policy_src_net_4','bitmap:port',['53']),
+                ('UBIOS4policy_src_net_4','hash:net',[]),
+                ('UBIOS4policy_src_net_4','hash:net',['10.24.0.0/23']),
+                ('UBIOS4policy_src_net_4','hash:net',['10.24.0.0/24 nomatch']),
+                ('UBIOS4policy_src_net_4','hash:net',['::/0']),
+                ('UBIOS4policy_src_net_4','hash:net',['not-an-address'])]:
+            with self.subTest(key=key,members=members),patch.dict(groups,{key:(kind,members)}):
+                with self.assertRaisesRegex(ValueError,'rule 8'):
+                    lan.check_policy([row],1053,apply=True,**kw)
+                self.assertEqual(before,self.iptables('filter','-S'))
+        # A real, unrelated deny cannot be skipped by recognizing the sets.
+        self.rules[row['zone']].insert(-1,['-p','tcp','--dport','53','-j','DROP'])
+        with self.assertRaisesRegex(ValueError,'TCP DNS deny'):
+            lan.check_policy([row],1053,apply=True,**kw)
+        self.assertEqual(len(self.rules['PREROUTING']),1)
+
     def test_scoped_hook_no_foreign_comments(self):
         for proto in ("udp","tcp"):
             for rule in lan.actions(self.row,proto,1053):

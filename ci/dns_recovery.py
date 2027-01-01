@@ -155,6 +155,42 @@ def guard_regression(ns,row,lookup):
                                          '-m','set','--match-set','gateways','dst','-j','DROP'])
 
 
+    # Network 11.2 uses a list:set per source network. New flows from a
+    # newly added source must stay native even before the next watcher pass.
+    group='UBIOS_policy_src_net_81'
+    child='UBIOS4policy_src_net_81'
+    dest='UBIOS_fw_group_81'
+    ports='UBIOS_fw_group_82'
+    with contextlib.ExitStack() as cleanup:
+        lan.command('ipset','create',ports,'bitmap:port','range','22-443')
+        cleanup.callback(lan.command,'ipset','destroy',ports)
+        for port in ('22','80','443'):lan.command('ipset','add',ports,port)
+        for key,kind in [(child,'hash:net'),('UBIOS6policy_src_net_81','hash:net'),
+                         ('gw4','hash:net'),(dest,'list:set'),(group,'list:set')]:
+            args=['family','inet6' if key.startswith('UBIOS6') else 'inet'] if kind=='hash:net' else []
+            if not supported('ipset','create',key,kind,*args):
+                print('::warning::Network group fixture requires hash:net and list:set.')
+                return
+            cleanup.callback(lan.command,'ipset','destroy',key)
+        for key,value in ((child,'10.73.20.0/24'),(group,child),(group,'UBIOS6policy_src_net_81'),
+                          ('gw4','10.73.20.1'),(dest,'gw4')):
+            lan.command('ipset','add',key,value)
+        rule=['-m','set','--match-set',group,'src','-m','set','--match-set',ports,'dst',
+              '-m','set','--match-set',dest,'dst','-j','DROP']
+        lan.ipt('filter','-I',ZONE,'2',*rule)
+        cleanup.callback(lan.ipt,'filter','-D',ZONE,*rule)
+        before=tuple(lan.ipt(t,'-S') for t in ('filter','nat'))
+        cleanup.callback(lan.clean,[row],1053)
+        lan.check_policy([row],1053,apply=True,live=live)
+        lan.check_policy([row],1053,verify=True,live=live)
+        lookup('dns-healthcheck.test')
+        lan.command('ipset','add',child,blocked+'/32')
+        lookup('dns-healthcheck.test',fallback=True,source=blocked)
+        lan.clean([row],1053)
+        assert tuple(lan.ipt(t,'-S') for t in ('filter','nat'))==before
+        print('Network groups · live exclusion and exact cleanup passed')
+
+
 def api(path):
     conn=http.client.HTTPConnection('127.0.0.1',13000,timeout=3)
     try:
