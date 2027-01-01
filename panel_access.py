@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import array
+import errno
 import hashlib
 import ipaddress as ip
 import json
@@ -266,16 +267,14 @@ def live_access(primary, policy, *, require_tunnel):
     base, sep, extra = policy.partition(SUFFIX)
     dev = check_local(facts, primary, base)
     if sep:
-        tunnel, addr, net = extra.split('@')
+        # Validate the canonical source and interface limit even when offline.
+        # The LAN policy is already checked. Only the exact live tunnel remains.
+        interfaces(primary, policy, dev)
+        tunnel, addr, _ = extra.split('@')
         if (tunnel, ip.IPv4Interface(addr)) not in tunnel_networks(facts):
             if require_tunnel:
                 raise ValueError('Teleport is unavailable or has changed. Reconnect and select it again.')
-            # A saved tunnel can be offline. Still check its source and the
-            # interface limit before accepting a LAN-only launch.
-            interfaces(primary, policy, dev)
             return dev, base
-        if edit_policy(facts, primary, base, net) != policy:
-            raise ValueError('Invalid Teleport dashboard selection')
     return dev, policy
 
 
@@ -389,14 +388,22 @@ def interfaces(primary, policy, dev):
     return groups
 
 
-def additional_listeners(groups, address):
+def additional_listeners(groups, address, *, optional_tunnel=None):
     """Bind only the validated secondary interfaces, before privileges are dropped."""
     sockets = []
     try:
         for device in list(groups)[1:]:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sockets.append(sock)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode() + b'\0')
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode() + b'\0')
+            except OSError as exc:
+                # UniFi can remove Teleport after inventory. Keep every LAN
+                # mandatory and never bind the unscoped socket.
+                if device != optional_tunnel or exc.errno != errno.ENODEV:
+                    raise
+                sockets.pop().close()
+                continue
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(address)
             sock.listen(128)
@@ -417,7 +424,9 @@ def prepare(dev, port):
         raise ValueError('Management interface changed')
     if not 1024 <= port <= 65535:
         raise ValueError('Invalid dashboard port')
-    sockets = additional_listeners(interfaces(primary, policy, dev), (str(primary.ip), port))
+    tunnel = policy.partition(SUFFIX)[2].partition('@')[0]
+    sockets = additional_listeners(interfaces(primary, policy, dev), (str(primary.ip), port),
+                                   optional_tunnel=tunnel)
     if not sockets:
         return
     try:

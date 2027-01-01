@@ -24,6 +24,11 @@ For [#22](https://github.com/jcastro/unifi-app-store/issues/22), upgrade an AdGu
 
 ### Service continuity
 
+- Take one IPv6 network offline and delay UDP cleanup while it leaves and rejoins. Other selected networks must keep filtering. Repeat after a firewall reload and verify that a shared policy error still triggers fallback.
+- Restore the clock after a filter check, then simulate increasing swap use while systemd reports service status. Keep temporary headroom until both memory readings are safe.
+- Disconnect Teleport between dashboard discovery and socket setup. Verify local access, the original client restrictions and manual configuration rollback.
+- Expire a StopLiga feed during API work and HTTPS connection setup. Reject stale changes and reconcile uncertain writes before retrying.
+- Simulate incomplete GitHub metadata and failed app downloads in different orders. Keep the last working installation and verify the retry schedule.
 - Interrupt a staged filter update during shutdown and on either side of the directory exchange. Preserve concurrent edits, check the next refresh and report any failed restart. Test a provisional 230 MiB limit with and without memory pressure.
 - Fail a dashboard check and an unrelated service together. Verify the recovery report, the remaining app checks and IPv6 restart eligibility separately.
 - Change Tailscale accounts or preferences during route checks. Losing a route behind another router must not remove verified direct networks during rollback.

@@ -556,9 +556,7 @@ def stage(current,changes,arch,target,*,pending=None):
     pins=verified_entries(current)
     excluded={name for artifact in changes for name in artifact.members}
     require(excluded.issubset(pins),'This app is not part of this installation')
-    for name in pins:
-        if name in excluded or name=='versions':continue
-        stage_app_file(current,name,target,live_panel=False)
+    prepared=False
     body=(current/'versions').read_text()
     old=versions(body)
     for artifact in changes:
@@ -574,10 +572,18 @@ def stage(current,changes,arch,target,*,pending=None):
                                    exc.returncode not in (6,7,18,22,28,52,56)):
                 raise
             path.unlink(missing_ok=True)
-            for name in artifact.members:stage_app_file(current,name,target)
+            if prepared:
+                for name in artifact.members:stage_app_file(current,name,target)
             excluded.difference_update(artifact.members)
             pending.append(artifact.app)
             continue
+        # Wait for the first download before copying the installation. Include
+        # any apps that already failed, and keep later failures individually.
+        if not prepared:
+            for name in pins:
+                if name in excluded or name=='versions':continue
+                stage_app_file(current,name,target,live_panel=False)
+            prepared=True
         pins.update(unpack(artifact,arch,path,target))
         path.unlink()
         body=body.replace(key+old[artifact.app],key+artifact.release)
@@ -586,6 +592,7 @@ def stage(current,changes,arch,target,*,pending=None):
                             stderr=sp.STDOUT,timeout=12,text=True)
         require(re.search(r'(?<![0-9.])'+re.escape(artifact.release)+r'(?![0-9.-])',out),
                 'The binary does not match the published version')
+    if not prepared:return
     (target/'versions').write_bytes(body.encode())
     pins['versions']=hashlib.sha256(body.encode()).hexdigest()
     seal_stage(target,pins)
@@ -682,10 +689,12 @@ def release_info():
     count=0
     for count,row in enumerate(release_rows(get(RELEASES)),1):
         require(count<=100,'Unexpected GitHub release count')
-        if not isinstance(row,dict) or row.get('draft') is not False or row.get('prerelease') is not False:
-            continue
-        tag=row.get('tag_name','')
-        if not isinstance(tag,str) or not re.fullmatch('v'+VERSION,tag):continue
+        # A partial response must not make an older release look current for 24 hours.
+        require(isinstance(row,dict) and type(row.get('draft')) is bool and
+                type(row.get('prerelease')) is bool and isinstance(row.get('tag_name'),str)
+                and row['tag_name'].strip(),'Incomplete GitHub release')
+        tag=row['tag_name']
+        if row['draft'] or row['prerelease'] or not re.fullmatch('v'+VERSION,tag):continue
         number=version(tag[1:])
         require(number not in seen,'Duplicate GitHub release')
         seen.add(number)
@@ -847,6 +856,7 @@ TECHNITIUM_BETAS = {
     '0.1.0-beta.8': '84661c5300dd7e49f1d45fde413ec36d60a47bd337ce7f226377590aba1de5d0',
     '0.1.0-beta.9': '4817028a09020950eb9fa43bd0b155ba5bea2dbfcb954527d3c0a6cf5d3021c5',
     '0.1.0-beta.10': '400d3d1a8519c65d99aa71c765b241e3578fc986b8153460caaa097f08ed89ad',
+    '0.1.0-beta.11': '742fdc2d5d3357d00cbac592c2b66fd93065cf9d42996ac0ddbd77d0395add7a',
 }
 
 

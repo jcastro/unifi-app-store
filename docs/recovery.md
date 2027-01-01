@@ -14,6 +14,8 @@ After a restart, IPv4 can run on its own until all saved IPv6 networks pass thei
 
 Automatic IPv6 recovery can restart the resolver. It waits for the AdGuard and DNS checks to pass first. Open **AdGuard Home → IPv6 DNS** to check progress or retry. **Waiting** keeps your selection. **Check IPv6 routes** means the gateway could not confirm a route back to your clients. Test DNS from a device on each affected network.
 
+If an IPv6 network drops out, the supervisor retries that network while healthy networks keep filtering. A shared DNS or firewall failure can still switch all affected networks back to UniFi DNS.
+
 If UniFi removes a gateway address, restore it before restarting AdGuard or changing DNS networks. Even an unselected LAN can have a configured listener. To stop filtering a network, deselect it in the DNS network picker.
 
 If a list or setting changes while the store prepares a filter update, the store keeps the newer local data and skips the swap. If AdGuard fails to restart, check **Status and diagnostics → Details** before retrying.

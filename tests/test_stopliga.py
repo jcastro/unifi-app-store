@@ -100,6 +100,20 @@ class Feed(unittest.TestCase):
             conn.return_value.getresponse.return_value.status=304
             with self.assertRaises(sl.Problem):sl.download('',old)
 
+    def test_expired_leading_metadata_stops_before_reading_the_history(self):
+        for updated in (NOW-sl.MAX_AGE-1,NOW+301):
+            source=feed([row()]*2048,lastUpdate=stamp(updated))
+            with self.subTest(updated=updated):
+                with self.assertRaisesRegex(sl.Problem,'expired'):
+                    sl.parse_feed(source,NOW)
+                self.assertLessEqual(source.tell(),65536)
+            trailing=io.BytesIO(json.dumps(dict(data=[row()],lastUpdate=stamp(updated))).encode())
+            with self.assertRaisesRegex(sl.Problem,'expired'):
+                sl.parse_feed(trailing,NOW)
+        for updated in (NOW-sl.MAX_AGE,NOW+300):
+            result=sl.parse_feed(feed([row()],lastUpdate=stamp(updated),blocked=True),NOW)
+            self.assertEqual(result['hosts'],HOSTS[:1])
+
     def test_expiry_checked_after_downloading_a_full_response(self):
         for start,end,valid in ((NOW,NOW+sl.MAX_AGE,True),
                                 (NOW+sl.MAX_AGE-1,NOW+sl.MAX_AGE+1,False),
@@ -377,7 +391,7 @@ class MockNetwork:
             raise sl.Unsupported
         return copy.deepcopy(self.rows)
 
-    def request(self,method,path,body=None):
+    def request(self,method,path,body=None,*,updated=None):
         self.writes.append((method,path,copy.deepcopy(body)))
         if method=='POST':
             assert not self.rows and not body['enabled']
@@ -508,6 +522,171 @@ class Policy(unittest.TestCase):
             sl.sync()
             self.assertFalse(self.api.rows[0]['enabled'])
             self.assertEqual(sl.download.call_count,2)
+
+    def test_expiry_during_inventory_prevents_creation_or_destination_changes(self):
+        self.enable()
+        self.payload['updated']=NOW-sl.MAX_AGE+1
+        original=self.api.records
+        def delayed(path):
+            result=original(path)
+            if path==V2:clock.return_value=NOW+2
+            return result
+        with patch.object(sl.time,'time',return_value=NOW) as clock:
+            with patch.object(self.api,'records',side_effect=delayed):
+                self.assertIn('Routing off',sl.sync(True))
+            self.assertFalse(self.api.writes)
+            self.assertIsNone(sl.binding())
+            clock.return_value=NOW+1  # Exactly the 20-minute limit.
+            self.assertIn('policy active',sl.sync(True))
+            self.payload['hosts']=HOSTS[:1]
+            with patch.object(self.api,'records',side_effect=delayed):
+                self.assertIn('Routing off',sl.sync(True))
+            self.assertEqual(self.api.rows,[dict(sl.make_route(SETUP,HOSTS,False),_id='id1')])
+            self.assertEqual([m for m,_,_ in self.api.writes],['POST','PUT','PUT'])
+
+    def test_expiry_during_creation_readback_does_not_enable_or_duplicate(self):
+        self.enable()
+        self.payload['updated']=NOW-sl.MAX_AGE+1
+        original=self.api.records
+        def delayed(path):
+            result=original(path)
+            if path==V2 and result:clock.return_value=NOW+2
+            return result
+        with patch.object(sl.time,'time',return_value=NOW) as clock:
+            with patch.object(self.api,'records',side_effect=delayed):
+                self.assertIn('Routing off',sl.sync(True))
+            self.assertEqual([m for m,_,_ in self.api.writes],['POST'])
+            self.assertFalse(self.api.rows[0]['enabled'])
+            self.assertEqual(sl.binding()['id'],'id1')
+            self.payload['updated']=NOW+2
+            self.assertIn('policy active',sl.sync())
+            self.assertEqual([m for m,_,_ in self.api.writes],['POST','PUT'])
+
+    def test_expiry_during_activation_readback_never_overwrites_a_manual_edit(self):
+        self.enable()
+        self.payload['updated']=NOW-sl.MAX_AGE+1
+        original=self.api.records
+        def edited(path):
+            result=original(path)
+            if path==V2 and result and result[0]['enabled']:
+                clock.return_value=NOW+2
+                self.api.rows[0]['network_id']='changed'
+            return result
+        with patch.object(sl.time,'time',return_value=NOW) as clock, \
+                patch.object(self.api,'records',side_effect=edited):
+            self.assertIn('Routing unconfirmed',sl.sync(True))
+        self.assertEqual(self.api.rows[0]['network_id'],'changed')
+        self.assertEqual([m for m,_,_ in self.api.writes],['POST','PUT'])
+
+    def test_expiry_during_activation_disables_the_verified_policy(self):
+        self.enable()
+        self.payload['updated']=NOW-sl.MAX_AGE+1
+        original=self.api.request
+        def delayed(method,path,body,*,updated=None):
+            result=original(method,path,body,updated=updated)
+            if body['enabled']:clock.return_value=NOW+2
+            return result
+        with patch.object(sl.time,'time',return_value=NOW) as clock, \
+                patch.object(self.api,'request',side_effect=delayed):
+            self.assertIn('Routing off',sl.sync(True))
+        self.assertEqual([m for m,_,_ in self.api.writes],['POST','PUT','PUT'])
+        self.assertFalse(self.api.rows[0]['enabled'])
+        self.assertNotIn('pending',sl.binding())
+
+    def test_clock_correction_during_vpn_check_cannot_authorize_creation(self):
+        self.enable()
+        self.payload['updated']=NOW
+        original=sl.vpn_clients
+        def corrected(api,site):
+            clock.return_value=NOW-301
+            return original(api,site)
+        with patch.object(sl.time,'time',return_value=NOW) as clock, \
+                patch.object(sl,'vpn_clients',side_effect=corrected):
+            sl.sync(True)
+        self.assertFalse(self.api.writes)
+        self.assertEqual(sl.runtime_data('status.json')['routed'],0)
+
+    def test_expiry_while_saving_a_pending_write_restores_the_journal(self):
+        self.enable()
+        self.payload['updated']=NOW-sl.MAX_AGE+1
+        original=sl.remember
+        def delayed(owner):
+            original(owner)
+            if owner and 'pending' in owner:clock.return_value+=2
+        with patch.object(sl.time,'time',return_value=NOW) as clock:
+            with patch.object(sl,'remember',side_effect=delayed):
+                self.assertIn('Routing off',sl.sync(True))
+            self.assertFalse(self.api.writes)
+            self.assertIsNone(sl.binding())
+            self.payload['updated']=clock.return_value-sl.MAX_AGE+1
+            self.assertIn('policy active',sl.sync(True))
+            self.payload['hosts']=HOSTS[:1]
+            with patch.object(sl,'remember',side_effect=delayed):
+                self.assertIn('Routing off',sl.sync(True))
+        self.assertNotIn('pending',sl.binding())
+        self.assertEqual([m for m,_,_ in self.api.writes],['POST','PUT','PUT'])
+        self.assertEqual(self.api.rows,[dict(sl.make_route(SETUP,HOSTS,False),_id='id1')])
+
+    def test_expiry_during_tls_never_sends_or_strands_a_creation(self):
+        self.enable()
+        self.payload['updated'] = NOW - sl.MAX_AGE + 1
+        with patch.object(sl.time, 'time', return_value=NOW) as clock:
+            with patch.object(self.api, 'request', self.real_controller(KEY).request), \
+                    patch.object(sl.http.client, 'HTTPSConnection') as transport:
+                conn = transport.return_value
+                conn.sock.getpeercert.return_value = b'certificate'
+                conn.connect.side_effect = lambda: setattr(clock, 'return_value', NOW + 2)
+                result = sl.sync(True)
+                conn.request.assert_not_called()
+                conn.close.assert_called_once()
+                self.assertIsNone(sl.binding())
+                self.assertIn('Routing off', result)
+            self.payload['updated'] = NOW + 2
+            self.assertIn('policy active', sl.sync(True))
+            self.assertEqual([m for m, _, _ in self.api.writes], ['POST', 'PUT'])
+
+    def test_expiry_while_encoding_an_update_allows_only_verified_cleanup(self):
+        self.enable()
+        self.payload['updated'] = NOW - sl.MAX_AGE + 1
+        with patch.object(sl.time, 'time', return_value=NOW) as clock:
+            self.assertIn('policy active', sl.sync(True))
+            self.api.writes.clear()
+            self.payload['hosts'] = HOSTS[:1]
+            encode, write = sl.json.dumps, self.api.request
+            def slow_encode(data, **options):
+                result = encode(data, **options)
+                if conn.connect.called and isinstance(data, dict) and data.get('enabled'):
+                    clock.return_value = NOW + 2
+                return result
+            with patch.object(self.api, 'request', self.real_controller(KEY).request), \
+                    patch.object(sl.http.client, 'HTTPSConnection') as transport, \
+                    patch.object(sl.json, 'dumps', side_effect=slow_encode):
+                conn = transport.return_value
+                conn.sock.getpeercert.return_value = b'certificate'
+                conn.request.side_effect = lambda method, path, raw, headers: write(
+                    method, path.removeprefix(sl.PREFIX), json.loads(raw))
+                conn.getresponse.return_value = Mock(status=204, length=0, read=Mock(return_value=b''))
+                self.assertIn('Routing off', sl.sync(True))
+            self.assertEqual(self.api.writes, [('PUT', V2 + '/id1', sl.make_route(SETUP, HOSTS, False))])
+            self.assertNotIn('pending', sl.binding())
+
+    def test_expiry_after_send_cannot_discard_an_unconfirmed_creation(self):
+        self.enable()
+        self.payload['updated'] = NOW - sl.MAX_AGE
+        def lost_reply():
+            clock.return_value = NOW + 1
+            raise TimeoutError()
+        with patch.object(sl.time, 'time', return_value=NOW) as clock, \
+                patch.object(self.api, 'request', self.real_controller(KEY).request), \
+                patch.object(sl.http.client, 'HTTPSConnection') as transport:
+            conn = transport.return_value
+            conn.sock.getpeercert.return_value = b'certificate'
+            conn.getresponse.side_effect = lost_reply
+            self.assertIn('Routing unconfirmed', sl.sync(True))
+            self.assertIn('pending', sl.binding())
+            self.payload['updated'] = NOW + 1
+            self.assertIn('Unconfirmed creation', sl.sync(True))
+            conn.request.assert_called_once()
 
     def test_interruption_after_fetch_cannot_skip_next_reconciliation(self):
         self.enable()

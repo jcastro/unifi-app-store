@@ -1,5 +1,6 @@
 """HTTPS access independent of DNS scope. Lab data."""
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -184,6 +185,20 @@ class Access(unittest.TestCase):
                     panel.live_access(A,OLD+panel.SUFFIX+suffix,require_tunnel=False)
             peer='tlprt0@10.73.40.7/32@10.73.40.7/32'
             self.assertEqual(panel.live_access(A,OLD+panel.SUFFIX+peer,require_tunnel=False),('br0',OLD))
+
+    def test_live_teleport_validates_each_inventory_once_and_checks_the_exact_source(self):
+        inventory = REPORT + 'UCG_PANEL_TELEPORT=tlprt0 10.73.40.1/24\n'
+        prefix = NEW + panel.SUFFIX + 'tlprt0@10.73.40.1/24@'
+        policy = prefix + '10.73.40.3/32'
+        with patch.object(panel.sp, 'check_output', return_value=inventory), \
+                patch.object(panel, 'available', wraps=panel.available) as local, \
+                patch.object(panel, 'tunnel_networks', wraps=panel.tunnel_networks) as tunnels:
+            self.assertEqual(panel.live_access(A, policy, require_tunnel=True), ('br0', policy))
+            self.assertEqual((local.call_count, tunnels.call_count), (1, 1))
+        with patch.object(panel.sp, 'check_output', return_value=inventory):
+            for value in ('10.73.40.3', '10.73.40.1/32', '10.73.41.3/32', '10.73.40.0/23'):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    panel.live_access(A, prefix + value, require_tunnel=False)
 
     def test_disconnected_tunnel_still_counts_towards_the_interface_limit(self):
         report=REPORT+''.join(f'UCG_LAN=br{i} 10.77.{i}.1/24\nUCG_ZONE=br{i} UBIOS_LAN_LOCAL_USER\n'
@@ -696,6 +711,56 @@ doctor
         first.close.assert_called_once()
         second.close.assert_called_once()
 
+    def test_disconnect_during_tunnel_bind_keeps_only_the_approved_lan_sockets(self):
+        inventory = REPORT + 'UCG_PANEL_TELEPORT=teleport0 10.73.40.3/32\n'
+        for base in (OLD, NEW):
+            policy = base + panel.SUFFIX + 'teleport0@10.73.40.3/32@10.73.40.3/32'
+            local, tunnel = Mock(), Mock()
+            local.fileno.return_value = 17
+            tunnel.setsockopt.side_effect = OSError(errno.ENODEV, 'Device removed')
+            with self.subTest(base=base), patch.object(panel, 'read_config', return_value=(A, policy, 'v1')), \
+                    patch.object(panel.sp, 'check_output', return_value=inventory), \
+                    patch.dict(panel.os.environ, {'NOTIFY_SOCKET': '@supervisor'}), \
+                    patch.object(panel.socket, 'SO_BINDTODEVICE', 25, create=True), \
+                    patch.object(panel.socket, 'socket') as create:
+                notify = create.return_value.__enter__.return_value
+                create.side_effect = ([local] if base == NEW else []) + [tunnel, create.return_value]
+                panel.prepare('br0', 13443)
+                tunnel.bind.assert_not_called()
+                tunnel.close.assert_called_once()
+                if base == NEW:
+                    local.close.assert_called_once()
+                    self.assertEqual(list(notify.sendmsg.call_args_list[0].args[1][0][2]), [17])
+                else:
+                    notify.sendmsg.assert_not_called()
+
+    def test_missing_lan_and_denied_tunnel_are_still_startup_errors(self):
+        policy = NEW + panel.SUFFIX + 'tlprt0@10.73.40.3/32@10.73.40.3/32'
+        for index, code in ((0, errno.ENODEV), (1, errno.EPERM)):
+            sockets = [Mock(), Mock()]
+            sockets[index].setsockopt.side_effect = OSError(code, 'Bind failed')
+            with self.subTest(index=index), patch.object(panel, 'read_config', return_value=(A, policy, 'v1')), \
+                    patch.object(panel, 'live_access', return_value=('br0', policy)), \
+                    patch.object(panel.socket, 'SO_BINDTODEVICE', 25, create=True), \
+                    patch.object(panel.socket, 'socket', side_effect=sockets), self.assertRaises(OSError) as exc:
+                panel.prepare('br0', 13443)
+            self.assertEqual(exc.exception.errno, code)
+            for sock in sockets[:index + 1]:
+                sock.close.assert_called_once()
+
+    def test_explicit_teleport_change_rolls_back_if_only_lan_started(self):
+        policy = OLD + panel.SUFFIX + 'tlprt0@10.73.40.3/32@10.73.40.3/32'
+        args = b'ucg-helper\0panel\0host:13443\0' + OLD.encode() + b'\0'
+        with patch.object(panel, 'read_config', return_value=(A, OLD, 'v1')), \
+                patch.object(panel, 'validate_live', return_value='br0'), \
+                patch.object(panel, 'save') as save, patch.object(panel, 'restart') as restart, \
+                patch.object(panel.sp, 'check_output', return_value='42'), \
+                patch.object(Path, 'read_bytes', return_value=args), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaisesRegex(ValueError, 'Teleport listener did not start'):
+            panel.change('v1', policy)
+        self.assertEqual([c.args for c in save.call_args_list], [(A, policy), (A, OLD)])
+        self.assertEqual(restart.call_count, 2)
+
     def test_prestart_handoff_and_missing_supervisor(self):
         policy=panel.encode(self.f,A,'local')
         with patch.object(panel,'read_config',return_value=(A,policy,'digest')), \
@@ -730,10 +795,14 @@ doctor
             return sock
         with patch.object(panel.socket,'SO_BINDTODEVICE',25,create=True), \
              patch.dict(panel.os.environ,{'LISTEN_FDS':'3'}),patch.object(panel.socket,'socket') as get:
-            get.side_effect=[received(dev) for dev in ['br0','br20','br10']]
-            sockets,access=panel.listeners(A,policy,'br0',addr)
-            self.assertEqual(access,'10.73.0.0/24;10.73.20.0/24;10.73.10.0/24')
-            self.assertEqual(len(sockets),3)
+            saved = policy + panel.SUFFIX + 'tlprt0@10.73.40.3/32@10.73.40.3/32'
+            for expected in (policy, saved):
+                get.side_effect=[received(dev) for dev in ['br0','br20','br10']]
+                sockets,access=panel.listeners(A,expected,'br0',addr)
+                self.assertEqual(access,'10.73.0.0/24;10.73.20.0/24;10.73.10.0/24')
+                self.assertEqual(len(sockets),3)
+            get.side_effect=[received(dev) for dev in ['br0','br20','tlprt0']]
+            with self.assertRaises(ValueError):panel.listeners(A,saved,'br0',addr)
             for bad in [received('wan0'),received('br0'),received('br10',('0.0.0.0',13443))]:
                 get.side_effect=[received('br0'),bad]
                 with self.assertRaises(ValueError):panel.listeners(A,policy,'br0',addr)

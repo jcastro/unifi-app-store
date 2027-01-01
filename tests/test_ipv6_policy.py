@@ -616,6 +616,165 @@ class IPv6Policy(unittest.TestCase):
             self.probe.side_effect=None
             if cause=='wildcard':self.fw.sockets.pop()
 
+    def test_partial_conntrack_timeout_preserves_other_lans_and_retries_only_pending_flows(self):
+        self.start_multiple()
+        lan.watch_ipv6(self.rows,PORT)
+        self.fw.links.pop()
+        self.fw.flows.clear()
+        expected=[rule for rule in self.fw.targets if 'br0' in rule]
+        errors=[sp.TimeoutExpired('conntrack',4),PermissionError('busy')]
+        def run(args,**kw):
+            result=self.fw.flow(args,**kw)
+            if args[1]=='-D' and GLOBAL in args and errors:raise errors.pop()
+            return result
+        self.flow.side_effect=run
+        retired=set()
+        for attempt in range(4):
+            with self.assertRaisesRegex(lan.IPv6Partial,'1/2 LANs.*br5') as failure:
+                lan.watch_ipv6(self.rows,PORT,retired=retired)
+            self.assertEqual('retry' in str(failure.exception),attempt<2)
+            self.assertEqual(self.fw.targets,expected)
+            self.assertEqual(len(self.fw.guards),16)
+            self.assertEqual(len(self.fw.flows),min(3,attempt+1))
+            self.assertTrue(all(GLOBAL in flow for flow in self.fw.flows))
+
+    def test_partial_watcher_rechecks_deletion_after_reload_and_recovery(self):
+        self.start_multiple()
+        lan.watch_ipv6(self.rows,PORT)
+        addresses=self.fw.links.pop()
+        lost=[entry for entry in self.fw.targets if 'br5' in entry]
+        self.mock(lan,'healthy')
+        self.mock(lan,'check_policy')
+        self.fw.flows.clear()
+        counters=[]
+        def tick(seconds):
+            failures=[f for f in self.fw.flows if GLOBAL in f and f[1]=='-D' and f[-1]==str(PORT)]
+            counters.append((len(self.fw.targets),len(failures)))
+            if len(counters)==2:self.fw.rules['nat']['PREROUTING'].extend(lost)
+            if len(counters)==4:self.fw.links.append(addresses)
+            if len(counters)==5:self.fw.links.pop()
+            if len(counters)==7:self.ipv4.unlink()
+        self.mock(lan.time,'sleep',side_effect=tick)
+        with redirect_stdout(io.StringIO()):lan.main('watch')
+        self.assertEqual(counters,[(2,1),(2,1),(2,2),(2,2),(4,2),(2,3),(2,3)])
+
+    def test_partial_readmission_and_cold_start_udp_failures_leave_verified_lan_active(self):
+        self.start_multiple()
+        for op,old_port,cold in (('-L',PORT,False),('-D',53,False),('-D',53,True)):
+            with self.subTest(op=op,port=old_port,cold=cold):
+                retired=set()
+                lan.watch_ipv6(self.rows,PORT)
+                expected=[rule for rule in self.fw.targets if 'br0' in rule]
+                if not cold:
+                    saved=self.fw.links.pop()
+                    with self.assertRaises(lan.IPv6Partial):
+                        lan.watch_ipv6(self.rows,PORT,retired=retired)
+                    self.fw.links.append(saved)
+                self.fw.changes.clear()
+                def run(args,**kw):
+                    if args[1]==op and GLOBAL in args and args[-1]==str(old_port):
+                        raise sp.TimeoutExpired('conntrack',4)
+                    return self.fw.flow(args,**kw)
+                self.flow.side_effect=run
+                with self.assertRaisesRegex(lan.IPv6Partial,'1/2 LANs.*br5.*UDP'):
+                    lan.watch_ipv6(self.rows,PORT,retired=retired,cold=cold)
+                self.assertEqual(self.fw.targets,expected)
+                self.assertEqual(len(self.fw.guards),16)
+                self.assertTrue(all('br5' in entry[-1] for entry in self.fw.changes))
+                self.flow.side_effect=self.fw.flow
+                lan.watch_ipv6(self.rows,PORT,retired=retired)
+                self.assertFalse(retired)
+                self.assertEqual(len(self.fw.targets),4)
+                self.cli('verify')
+
+    def test_partial_watch_rechecks_firewall_changes_and_keeps_original_guard_deadline(self):
+        self.start_multiple()
+        lan.watch_ipv6(self.rows,PORT)
+        self.fw.links.pop()
+        self.mock(lan,'healthy')
+        self.mock(lan,'check_policy')
+        self.fw.commands.clear()
+        counts=[]
+        clock=self.mock(lan.time,'monotonic',return_value=100)
+        self.probe.reset_mock()
+        def tick(seconds):
+            self.assertEqual(len(self.fw.guards),16)
+            self.assertEqual(self.probe.call_count,2)
+            self.probe.reset_mock()
+            checks=[args for args in self.fw.commands if '-C' in args]
+            counts.append(sum('filter' in args for args in checks))
+            # The live redirects must be verified even on a guard cache hit.
+            self.assertGreaterEqual(sum('nat' in args for args in checks),2)
+            self.fw.commands.clear()
+            if len(counts)==1:clock.return_value+=lan.FULL_CHECK_SECONDS-1
+            if len(counts)==2:clock.return_value+=1
+            if len(counts)==3:self.fw.rules['filter']['INPUT'].pop(0)
+            if len(counts)==5:clock.return_value-=1000
+            if len(counts)==6:self.ipv4.unlink()
+        self.mock(lan.time,'sleep',side_effect=tick)
+        with redirect_stdout(io.StringIO()):lan.main('watch')
+        self.assertEqual(counts[:3],[16,0,16])
+        self.assertGreaterEqual(counts[3],16)
+        self.assertEqual(counts[4:],[16,16])
+
+    def test_partial_watch_isolates_both_udp_transition_phases_in_one_pass(self):
+        self.start_multiple()
+        host='fd42:66::1'
+        row=dict(dev='br6',addr='10.66.0.1/24',src='10.66.0.0/24',zone='UBIOS_CUSTOM2_LOCAL_USER')
+        self.rows.append(row)
+        self.live.return_value.append([row['dev'],row['addr']])
+        self.fw.links.append(bridge(address(host),dev='br6'))
+        self.fw.rules['filter'][HOOK].append(['-i','br6','-j',row['zone']])
+        self.fw.rules['filter'][row['zone']]=[['-j','ACCEPT']]
+        self.saved.write_text(json.dumps([record(),record(GLOBAL,'br5'),record(host,'br6')]))
+        self.ipv4.write_text(json.dumps(self.rows))
+        self.cli('guard')
+        self.fw.listen(host,53)
+        self.fw.listen(host)
+        self.mock(lan.time,'monotonic',return_value=100)
+        retired=set()
+        lan.watch_ipv6(self.rows,PORT)
+        stable=[rule for rule in self.fw.targets if 'br0' in rule]
+        links=self.fw.links
+        self.fw.links=links[:1]
+        with self.assertRaises(lan.IPv6Partial) as first:
+            lan.watch_ipv6(self.rows,PORT,retired=retired)
+        self.assertEqual(retired,{'br5','br6'})
+        self.fw.links=links
+        self.fw.commands.clear()
+        self.fw.changes.clear()
+        self.fw.flows.clear()
+        def failures(args,**kw):
+            result=self.fw.flow(args,**kw)
+            if (args[1]=='-L' and GLOBAL in args) or (args[1]=='-D' and host in args and args[-1]=='53'):
+                raise sp.TimeoutExpired('conntrack',4)
+            return result
+        self.flow.side_effect=failures
+        with self.assertRaisesRegex(lan.IPv6Partial,'1/3 LANs.*br5.*UDP.*br6.*UDP') as second:
+            lan.watch_ipv6(self.rows,PORT,first.exception.guards,retired=retired)
+        self.assertEqual(self.fw.targets,stable)
+        self.assertEqual(len(self.fw.guards),24)
+        self.assertFalse(any('filter' in cmd and '-C' in cmd for cmd in self.fw.commands))
+        self.assertFalse(any('br0' in change[-1] for change in self.fw.changes))
+        self.assertTrue(any('br6' in change[-1] and change[1]=='-D' for change in self.fw.changes))
+        self.assertFalse(any('br5' in change[-1] and change[1]=='-A' for change in self.fw.changes))
+        self.flow.side_effect=self.fw.flow
+        lan.watch_ipv6(self.rows,PORT,second.exception.guards,retired=retired)
+        self.assertFalse(retired)
+        self.assertEqual(len(self.fw.targets),6)
+        self.cli('verify')
+
+    def test_partial_rule_delete_failure_still_requests_safe_fallback(self):
+        self.start_multiple()
+        lan.watch_ipv6(self.rows,PORT)
+        self.fw.links.pop()
+        self.fw.fail=lambda t,a,c,r:t=='nat' and a=='-D' and 'br5' in r
+        with self.assertRaisesRegex(ValueError,'Could not retire all') as error:
+            lan.watch_ipv6(self.rows,PORT)
+        self.assertNotIsInstance(error.exception,lan.IPv6Partial)
+        self.assertFalse(any('br0' in entry for entry in self.fw.targets))
+        self.assertEqual(len(self.fw.guards),16)
+
     def test_multiple_lans_watcher_reports_partial_once_and_restores_without_restart(self):
         self.start_multiple()
         self.mock(lan,'healthy')

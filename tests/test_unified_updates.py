@@ -243,6 +243,18 @@ class StoreUpdates(unittest.TestCase):
         self.assertEqual(self.downloads,['adguard','tailscale','tailscale'])
         self.assertFalse(up.automatic())
 
+    def test_failed_downloads_do_not_prepare_or_hash_an_unused_copy(self):
+        run=self.vendor_pair()
+        self.failures={'adguard':28,'tailscale':22}
+        with patch.object(up,'stage_app_file',wraps=up.stage_app_file) as copy, \
+                patch.object(up,'seal_stage',wraps=up.seal_stage) as seal:
+            with self.assertRaisesRegex(SystemExit,'Could not verify AdGuard Home, Tailscale'):run('daily')
+            self.assertEqual(self.downloads,['adguard','tailscale'])
+            self.assertEqual(self.scopes,[])
+            self.assertEqual(up.remaining(self.clock,up.last()),3600)
+            copy.assert_not_called()
+            seal.assert_not_called()
+
     def test_download_errors_never_mask_integrity_storage_or_total_failure(self):
         run=self.vendor_pair()
         for errors in ({'tailscale':'bad checksum'},{'tailscale':23},{'adguard':28,'tailscale':22},
@@ -262,6 +274,42 @@ class StoreUpdates(unittest.TestCase):
         self.assertEqual(self.scopes,['adguard'])
         self.assertIn('Tailscale',up.last()['summary'])
         self.assertFalse(up.last()['ok'])
+
+    def test_incomplete_release_list_cannot_confirm_or_install_an_older_result(self):
+        release=dict(tag_name='v1.7.10',draft=False,prerelease=False)
+        newer=dict(release,tag_name='v1.7.11')
+        for row in (None,{},dict(tag_name='v1.7.11',draft=False),dict(newer,draft=0),
+                    dict(newer,prerelease=None),dict(newer,tag_name=''),dict(newer,tag_name=11)):
+            with self.subTest(row=row),patch.object(up,'get',return_value=json.dumps([release,row])):
+                with self.assertRaisesRegex(ValueError,'Incomplete GitHub release'):up.release_info()
+
+    def test_incomplete_manager_check_retries_in_an_hour_without_deferring_app_checks(self):
+        old=self.installation('tailscale',('tailscale',)).rename(self.root/'rel.old')
+        self.base.rmdir()
+        self.base.symlink_to(old.name)
+        (self.root/'enabled').touch()
+        current=dict(tag_name='v1.7.9',draft=False,prerelease=False)
+        partial=dict(tag_name='v1.7.10',draft=False)
+        with patch.object(up.sys,'argv',['updates.py','manager-daily']), \
+                patch.object(up.time,'time',return_value=1000) as clock, \
+                patch.object(up,'get',return_value=json.dumps([current,partial])) as fetch, \
+                patch.object(up.sp,'run') as activate,contextlib.redirect_stdout(io.StringIO()):
+            up.record(True,'up to date')
+            apps=up.last()
+            with self.assertRaisesRegex(SystemExit,'Incomplete GitHub release'):up.main()
+            self.assertFalse(up.last(up.MANAGER_LOG)['ok'])
+            clock.return_value+=3599
+            self.assertEqual(up.schedule(),1)
+            up.main()
+            fetch.assert_called_once_with(up.RELEASES)
+            clock.return_value+=1
+            self.assertEqual(up.schedule(),'manager')
+            fetch.return_value=json.dumps([current])
+            up.main()
+            self.assertEqual(fetch.call_count,2)
+            self.assertEqual(up.remaining(clock.return_value,up.last(up.MANAGER_LOG)),86400)
+            self.assertEqual(up.last(),apps)
+            activate.assert_not_called()
 
     def test_release_updates_all_and_only_installed_apps(self):
         self.archive()

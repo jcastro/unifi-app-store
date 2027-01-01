@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.8.20](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.20) · 2027-01-01
+
+**More reliable DNS recovery and app updates**
+
+- Keep filtering on healthy IPv6 networks when another network loses its address or cannot clear old UDP connections. Retry pending work and skip repeated cleanup on disconnected networks. Shared firewall errors still trigger fallback.
+- Keep the AdGuard dashboard available on approved LANs if Teleport disappears during startup. Check RAM and swap again before releasing temporary filter update headroom. Recover filter timers after a clock correction.
+- StopLiga 0.1.10 drops expired feeds early and checks freshness again before sending policy changes to UniFi.
+- Retry incomplete GitHub release checks sooner. Avoid copying the installation when all app downloads fail.
+
+The DNS supervisor, dashboard and StopLiga may restart briefly during the update. DNS may run unfiltered while the supervisor checks the local rules.
+
 ## [1.8.19](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.19) · 2027-01-01
 
 **Safer filter updates and independent recovery checks**

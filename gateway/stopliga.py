@@ -45,6 +45,15 @@ class Denied(Problem):
     """UniFi explicitly rejected the request before applying a change."""
 
 
+class ExpiredFeed(Problem):
+    """The feed can expire while Network reads or verifies a policy."""
+
+
+def check_age(updated, now):
+    if not -300 <= now - updated <= MAX_AGE:
+        raise ExpiredFeed('Feed expired or gateway clock is incorrect')
+
+
 def require(ok, message):
     if not ok:
         raise Problem(message)
@@ -196,6 +205,7 @@ def parse_feed(source, now, isp='', *, preview=False):
     # Keep only adjacent values. Cache size is independent of feed length.
     last_time = last_ip = last_converted = last_report = None
     cutoff = dt.datetime.fromtimestamp(now - 86400 - MAX_AGE, dt.timezone.utc)
+    updated = None
     count = 0
     stream.take('{')
     while True:
@@ -203,8 +213,12 @@ def parse_feed(source, now, isp='', *, preview=False):
         require(isinstance(key, str) and key not in seen and len(seen) < 16, 'Invalid feed fields')
         seen.add(key)
         stream.take(':')
-        if key != 'data':
-            require(key in ('lastUpdate', 'isBlocked', 'blocked', 'state'), 'Unsupported feed fields')
+        if key == 'lastUpdate':
+            # Stop reading a stale response as soon as its timestamp arrives.
+            updated = timestamp(stream.value())
+            check_age(updated, now)
+        elif key != 'data':
+            require(key in ('isBlocked', 'blocked', 'state'), 'Unsupported feed fields')
             meta[key] = stream.value()
         else:
             for row in stream.rows():
@@ -269,8 +283,7 @@ def parse_feed(source, now, isp='', *, preview=False):
         stream.take(',')
     stream.take('}')
     require(not stream.peek() and count > 0, 'Empty or incomplete feed')
-    updated = timestamp(meta.get('lastUpdate'))
-    require(-300 <= now - updated <= MAX_AGE, 'Feed expired or gateway clock is incorrect')
+    require(updated is not None, 'Missing feed timestamp')
     require(not chosen or chosen in providers, 'Selected ISP is missing from the feed')
     flags = [meta[k] for k in ('blocked', 'isBlocked', 'state') if k in meta]
     require(all(type(f) is bool and f == flags[0] for f in flags), 'Inconsistent feed status')
@@ -326,7 +339,7 @@ def download(isp, cached=None, *, preview=False):
         response = conn.getresponse()
         now = int(time.time())
         if response.status == 304 and 'If-None-Match' in headers:
-            require(-300 <= now - cached['updated'] <= MAX_AGE, 'Cached feed expired or gateway clock is incorrect')
+            check_age(cached['updated'], now)
             return cached
         require(response.status == 200 and (response.length is None or response.length <= MAX_BYTES),
                 'Cannot retrieve the public feed')
@@ -337,8 +350,7 @@ def download(isp, cached=None, *, preview=False):
         require(response.length in (None, 0), 'Incomplete feed download')
         # A long response or clock correction can invalidate a previously
         # fresh feed between receiving its headers and using its routes.
-        require(-300 <= int(time.time()) - result['updated'] <= MAX_AGE,
-                'Feed expired or gateway clock is incorrect')
+        check_age(result['updated'], int(time.time()))
         etag = response.getheader('ETag', '')
         if ETAG.fullmatch(etag):
             result['etag'] = etag
@@ -520,7 +532,7 @@ class Controller:
         self.pin = pin
         self.csrf = ''
 
-    def request(self, method, path, body=None):
+    def request(self, method, path, body=None, *, updated=None):
         require(path.startswith(('/api/', '/v2/api/')) and '..' not in path, 'Invalid UniFi endpoint')
         # UniFi ships a self-signed certificate. Pin the certificate from loopback
         # on initial setup, and compare before sending any secret on each connection.
@@ -539,8 +551,13 @@ class Controller:
                 headers['X-CSRF-Token'] = self.csrf
             if body is not None:
                 headers['Content-Type'] = 'application/json'
-            conn.request(method, PREFIX + path, None if body is None else json.dumps(
-                body, separators=(',', ':')).encode(), headers)
+            payload = None if body is None else json.dumps(body, separators=(',', ':')).encode()
+            # TLS setup and encoding a large policy can outlast the feed.
+            # Only raise ExpiredFeed before handing the request to HTTP.
+            if updated is not None:
+                check_age(updated, int(time.time()))
+            conn.request(method, PREFIX + path, payload, headers)
+            del payload
             response = conn.getresponse()
             if response.status in (401, 403):
                 raise Denied('UniFi rejected the key or its permissions. Check the local integration')
@@ -863,22 +880,39 @@ def verify_write(api, config, owner):
     remember(owner)
 
 
-def put(api, config, path, owner, desired):
+def write_policy(api, method, path, owner, body, updated):
+    """Journal a write and cancel only a known unsent, expired request."""
+    if updated is None:
+        # Disabling or restoring a policy never requires a live feed.
+        remember(owner)
+        return api.request(method, path, body)
+    check_age(updated, int(time.time()))
+    remember(owner)
+    try:
+        check_age(updated, int(time.time()))
+        return api.request(method, path, body, updated=updated)
+    except ExpiredFeed:
+        # No request was sent. Restore the verified journal, or remove the
+        # placeholder for a creation that never reached the controller.
+        owner.pop('pending')
+        remember(owner if owner['id'] is not None else None)
+        raise
+
+
+def put(api, config, path, owner, desired, *, updated=None):
     # Save both valid hashes around the PUT. A lost reply can be reconciled
     # without replaying writes blindly or trusting a different controller.
     owner['pending'] = digest(desired)
-    remember(owner)
-    api.request('PUT', path + '/' + identifier(owner['id']), desired)
+    write_policy(api, 'PUT', path + '/' + identifier(owner['id']), owner, desired, updated)
     verify_write(api, config, owner)
 
 
-def create(api, config, path, desired):
+def create(api, config, path, desired, *, updated):
     # Never POST an enabled policy. Verify the new ID and full policy first.
     initial = dict(desired, enabled=False)
     owner = dict(site=config['site'], path=path, id=None, original=None, verified=None, pending=digest(initial))
-    remember(owner)
     try:
-        response = api.request('POST', path, initial)
+        response = write_policy(api, 'POST', path, owner, initial, updated)
     except Denied:
         # A 401/403 is a definitive refusal. A timeout or lost reply still
         # leaves the pending record in place to prevent a duplicate POST.
@@ -896,7 +930,7 @@ def create(api, config, path, desired):
     return owner
 
 
-def reconcile(api, config, hosts):
+def reconcile(api, config, hosts, *, updated=None):
     path, row, owner = current(api, config)
     if hosts:
         # current() has validated and normalized every address and verified
@@ -909,16 +943,19 @@ def reconcile(api, config, hosts):
             del entries  # Let del row release the old destinations before PUT and readback.
             desired = make_route(config, hosts, True)
         if not owner:
-            owner = create(api, config, path, desired)
+            owner = create(api, config, path, desired, updated=updated)
     elif row and row['enabled']:
         desired = dict(row, enabled=False)
     else:
         return False
-    if desired == row:
-        return False
-    del row
-    put(api, config, path, owner, desired)
-    return True
+    changed = desired != row
+    if changed:
+        del row
+        put(api, config, path, owner, desired, updated=updated)
+    # Inventory and readback can outlast the feed even without a new PUT.
+    if hosts and updated is not None:
+        check_age(updated, int(time.time()))
+    return changed
 
 
 def relinquish(api, config):
@@ -1140,14 +1177,23 @@ def sync(force=False):
                 if not vpns.get(config['vpn'], {}).get('available'):
                     hosts = []
                     status['warning'] = 'VPN client disabled, missing or offline'
-        if hosts or config.get('existing') or binding():
-            status['changed'] = reconcile(api, config, hosts)
-        else:
-            # A missing journal can mean either a new installation or a lost
-            # policy ID. Only reuse a recent absence across complete idle ticks.
-            # Always check again on manual sync, edit or an interrupted write.
-            previous = None if force or 'warning' in status else completed_check(old, now, INTERVAL + 120)
-            idle_check(api, config, previous if previous and not old['hosts'] else None, status)
+        if hosts:
+            try:
+                status['changed'] = reconcile(api, config, hosts, updated=feed['updated'])
+            except ExpiredFeed:
+                hosts = []
+                status['warning'] = 'Feed unavailable, invalid or stale'
+        if not hosts:
+            if config.get('existing') or binding():
+                # Re-read the policy even after a late expiry. A concurrent
+                # manual edit must still prevent us from disabling it.
+                status['changed'] = reconcile(api, config, hosts)
+            else:
+                # A missing journal can mean either a new installation or a lost
+                # policy ID. Only reuse a recent absence across complete idle ticks.
+                # Always check again on manual sync, edit or an interrupted write.
+                previous = None if force or 'warning' in status else completed_check(old, now, INTERVAL + 120)
+                idle_check(api, config, previous if previous and not old['hosts'] else None, status)
         status['routed'] = len(hosts)
     except ERRORS as exc:
         status['warning'] = message(exc)

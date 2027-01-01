@@ -1439,7 +1439,7 @@ def ipv6_retire(record,old_port,*,check=False):
     retire_udp(address.network,gw,gw,old_port,check=check)
 
 
-def ipv6_cleanup(records,port,guards=False):
+def ipv6_cleanup(records,port,guards=False,*,retry=None):
     """Always detach the redirects first. Remove guards only after AdGuard stops."""
     drops,targets=ipv6_rules(records,port)
     failures=[]
@@ -1448,6 +1448,11 @@ def ipv6_cleanup(records,port,guards=False):
         except V6_FAILURES as e:failures.append(e)
     for r in records:
         try:ipv6_retire(r,port)
+        except (OSError,ValueError,sp.TimeoutExpired) as e:
+            # Only the live partial watcher can retry a per-LAN UDP cleanup.
+            # Rule errors, full fallback and shutdown always remain strict.
+            if retry is None or guards:failures.append(e)
+            else:retry.add(r['dev'])
         except V6_FAILURES as e:failures.append(e)
     if guards and not failures:
         for rule in drops:
@@ -1627,7 +1632,7 @@ def ipv6_start(records,port):
     ipv6_guards(drops,ipv6_filter(ip6t('filter','-S')),True,rollback=True)
 
 
-def ipv6_check(rows,records,port,*,apply,previous=None,live=None,cold=False,report=False):
+def ipv6_check(rows,records,port,*,apply,previous=None,live=None,cold=False,report=False,retired=None):
     """Verify the complete transaction, but isolate per-LAN faults while watching."""
     # Protect the listener even while the DNS probe, native resolver, zone or
     # WAN check fails. Never let a full firewall reload leave port 1053 open.
@@ -1674,7 +1679,7 @@ def ipv6_check(rows,records,port,*,apply,previous=None,live=None,cold=False,repo
     nat=ip6t('nat','-S')
     if live is None:live=available()
     key=(guard_key,hashlib.sha256(nat.encode()).digest(),json.dumps(live))
-    if cached and not failed and previous[0]==key:
+    if cached and not cold and not failed and previous[0]==key:
         return previous
     if cached:
         _,targets=ipv6_rules(records,port)
@@ -1699,48 +1704,80 @@ def ipv6_check(rows,records,port,*,apply,previous=None,live=None,cold=False,repo
         if report and any(ipv6_route_warning(r['address'],diagnostics) for r in records):
             print('check-route')
         return
-    if not failed and len(existing)==len(targets):
-        # A previous watcher may have stopped between the last append and
-        # retirement of UDP flows still mapped to the native listener.
-        if cold:
-            for r in records:ipv6_retire(r,53)
-        # A guard repair changed the observed table. Never trust its old digest.
-        return (key,now) if cached or entries is original else None
-    if failed:
-        # Validate the entire NAT inventory above before detaching anything.
-        # Keep every listener guard, even when a bridge has disappeared.
-        reasons=' · '.join(f'{dev} {reason}' for dev,reason in failed.items())
-        require(len(failed)<len(records),reasons)
-        ipv6_cleanup([r for r in records if r['dev'] in failed],port)
-        records=[r for r in records if r['dev'] not in failed]
-        _,targets=ipv6_rules(records,port)
+    complete=not failed and len(existing)==len(targets)
+    # Never trust a digest from before a guard repair or extend its deadline
+    # because a different LAN changed. A partial key cannot match a full key.
+    verified=cached or entries is original
+    checked=previous[1] if cached else now
+    if cold or not complete:
+        try:ipv6_apply(records,port,targets,existing,failed,cold,retired)
+        except IPv6Partial as error:
+            if verified:error.guards=((guard_key,),checked)
+            raise
+    if complete and verified:return key,checked
+
+
+def ipv6_apply(records,port,targets,existing,failed,cold,retired):
+    """Isolate a LAN's UDP transition. Any unverified firewall change stays global."""
+    if retired is None:retired=set()
+    # A receipt is valid only for a continuous outage. The NAT inventory was
+    # read and verified on this pass, including after any firewall reload.
+    retired.intersection_update(failed)
+    retired.difference_update(rule[rule.index('-i')+1] for rule in targets if rule[2] in existing)
+    retry=set()
+
+    def retire(record,old_port,*,check=False):
+        try:ipv6_retire(record,old_port,check=check)
+        except (OSError,ValueError,sp.TimeoutExpired):
+            if len(records)==1:raise
+            failed[record['dev']]='IPv6 UDP transition pending'
+
+    def detach(devices):
+        if not devices:return
+        require(len(failed)<len(records),' · '.join(f'{d} {s}' for d,s in failed.items()))
+        ipv6_cleanup([r for r in records if r['dev'] in devices],port,retry=retry)
+        retired.update(devices-retry)
+
     pending=[rule for rule in targets if rule[2] not in existing]
     changed={rule[rule.index('-i')+1] for rule in pending}
     for r in records:
-        if r['dev'] in changed:ipv6_retire(r,port,check=True)
+        if r['dev'] in changed and r['dev'] not in failed:retire(r,port,check=True)
+    detach(failed.keys()-retired)
     for rule in pending:
+        if rule[rule.index('-i')+1] in failed:continue
         ip6t('nat','-A','PREROUTING',*rule[3:])
         require(ipv6_exact(rule),'Incomplete IPv6 DNS redirect')
+    # A previous watcher may have stopped between appending a rule and
+    # releasing flows still mapped to the native listener.
+    before=set(failed)
     for r in records:
-        if cold or r['dev'] in changed:ipv6_retire(r,53)
+        if r['dev'] not in failed and (cold or r['dev'] in changed):retire(r,53)
+    detach(failed.keys()-before)
     if failed:
-        raise IPv6Partial(f'IPv6 filtering active on {len(records)}/{len(records)+len(failed)} LANs · {reasons}')
+        reasons=' · '.join(f'{dev} {reason}' for dev,reason in failed.items())
+        if retry:reasons+=' · Will retry IPv6 UDP cleanup on '+', '.join(sorted(retry))
+        raise IPv6Partial(f'IPv6 filtering active on {len(records)-len(failed)}/{len(records)} LANs · {reasons}')
 
 
 class IPv6Partial(ValueError):
     """Working LANs remain protected. The next watch pass must retry the others."""
+    guards=None
 
 
-def watch_ipv6(rows,port,previous=None,*,selected=None,live=None,cold=False):
+def watch_ipv6(rows,port,previous=None,*,selected=None,live=None,cold=False,retired=None):
     records=selected if selected is not None else ipv6_saved()
+    if cold and retired:retired.clear()
     try:
         require(selected is None or selected==ipv6_saved(),'IPv6 configuration changed')
-        return ipv6_check(rows,records,port,apply=True,previous=previous,live=live,cold=cold)
+        result=ipv6_check(rows,records,port,apply=True,previous=previous,live=live,cold=cold,retired=retired)
     except IPv6Partial:
         raise
     except V6_FAILURES:
+        if retired:retired.clear()
         ipv6_cleanup(records,port)
         raise
+    if retired:retired.clear()
+    return result
 
 
 def ipv6_guard_recovery(records,port):
@@ -2774,6 +2811,23 @@ def cache_weight(active,root,signature,size):
     return max(size,24*lines)
 
 
+def filter_cooldown(path,seconds,content):
+    """Restart a private timer once after the gateway clock moves backwards."""
+    import stat
+    try:info=path.lstat()
+    except FileNotFoundError:return False
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink==1 and info.st_uid==os.geteuid(),
+            'Unexpected filter timer')
+    age=time.time()-info.st_mtime
+    if age<0:write_private(path,content)
+    return age<seconds
+
+
+def safe_to_shrink(group,normal):
+    return (int((group/'memory.current').read_text())<=(normal-64)*MIB and
+            int((group/'memory.swap.current').read_text())<=MIB)
+
+
 def review_cache():
     """Run after a healthy check under the manager lock. Preserve native settings."""
     home=D/'agh'
@@ -2802,7 +2856,7 @@ def review_cache():
     import shutil
     if shutil.disk_usage(root).free<2*CACHE_MAX+64*MIB:return
     last=root/'attempt'
-    if last.exists() and now-last.stat().st_mtime<1800:return
+    if filter_cooldown(last,1800,b'1\n'):return
     write_private(last,b'1\n')
     if not prepare_cache(active,root,sources,signature,due,registry_download,reserve=reserve):return
     activate_cache(active,root,signature,sources,raw)
@@ -2818,14 +2872,14 @@ def review_headroom(root,actual,total,available,anon,near):
     group=SLICE/AG_UNIT.name
     require(not state.is_symlink() and not group.is_symlink(),'Unexpected memory path')
     if state.exists():
-        saved,peak=json.loads(state.read_text())
+        raw=_ag6_read(state,128,private=True)
+        saved,peak=json.loads(raw)
+        require(type(saved) is int and type(peak) is int,'Invalid filter window')
         if saved!=normal or actual==normal:
             state.unlink()
             return
         if actual!=peak or not normal<peak<=normal+64:return
-        if time.time()-state.stat().st_mtime<5400:return
-        if int((group/'memory.current').read_text())>(normal-64)*MIB:return
-        if int((group/'memory.swap.current').read_text())>MIB:return
+        if filter_cooldown(state,5400,raw) or not safe_to_shrink(group,normal):return
         target=normal
     else:
         if not near or actual!=normal:return
@@ -2842,7 +2896,8 @@ def review_headroom(root,actual,total,available,anon,near):
             'Unexpected AdGuard service')
     with os.fdopen(os.open(group/'memory.max',os.O_RDWR|os.O_NOFOLLOW),'r+b',buffering=0) as f:
         require(f.read(64).strip()==str(actual*MIB).encode(),'Service limit changed')
-        if target<actual and int((group/'memory.current').read_text())>(normal-64)*MIB:return
+        # A filter reload may have started while systemd answered.
+        if target<actual and not safe_to_shrink(group,normal):return
         f.seek(0)
         value=str(target*MIB).encode()
         require(f.write(value)==len(value),'Incomplete limit write')
@@ -3303,6 +3358,7 @@ def main(action,*args):
         # IPv4-only installations beyond this single startup check.
         selected=None
         previous6=None
+        retired6=set()
         cold=True
         failures6=0
         last6=''
@@ -3342,7 +3398,7 @@ def main(action,*args):
                 if not attempts:retry4=[]
             if selected:
                 try:
-                    previous6=watch_ipv6(rows,port,previous6,selected=selected,live=live,cold=cold)
+                    previous6=watch_ipv6(rows,port,previous6,selected=selected,live=live,cold=cold,retired=retired6)
                     cold=False
                     if failures6:print('IPv6 DNS restored',flush=True)
                     failures6=0
@@ -3350,6 +3406,7 @@ def main(action,*args):
                 except V6_FAILURES as e:
                     previous6=None
                     if isinstance(e,IPv6Partial):
+                        previous6=e.guards
                         cold=False
                         reason=str(e)
                     else:

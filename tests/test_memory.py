@@ -522,6 +522,30 @@ class Refresh(unittest.TestCase):
             else:
                 with self.assertRaises(ValueError):lan.list_digest(self.old)
 
+    def test_filter_attempt_after_clock_reset_keeps_one_finite_cooldown(self):
+        marker=self.root/'attempt'
+        now=int(lan.time.time())
+        lan.write_private(marker,b'1\n')
+        os.utime(marker,(now+86400,now+86400))
+        with patch.object(lan,'pressure_ok',return_value=True), \
+                patch.object(lan,'memory_capacity',return_value=(3000,1200,100,384)), \
+                patch.object(lan,'cache_weight',return_value=24*lan.MIB), \
+                patch('shutil.disk_usage',return_value=Mock(free=512*lan.MIB)), \
+                patch.object(lan,'prepare_cache',return_value=False) as prepare:
+            for delta in (0,1000,1802):
+                stamp=now+delta-86400+500
+                os.utime(self.old,(stamp,stamp))
+                with patch.object(lan.time,'time',return_value=now+delta):lan.review_cache()
+                self.assertEqual(prepare.call_count,int(delta>=1800))
+
+    def test_filter_attempt_link_does_not_change_another_file(self):
+        marker=self.root/'attempt'
+        marker.symlink_to(self.old)
+        before=self.old.stat()
+        with self.assertRaises(ValueError):lan.filter_cooldown(marker,1800,b'1\n')
+        self.assertTrue(marker.is_symlink())
+        self.assertEqual(before.st_mtime_ns,self.old.stat().st_mtime_ns)
+
     def test_low_memory_after_download_discards_only_uncommitted_files(self):
         now=lan.time.time()
         stamp=now-86400+500
@@ -738,6 +762,11 @@ class Refresh(unittest.TestCase):
             lan.review_headroom(self.root,272,2887,800,102,True)
             self.assertEqual(capacity()[-1],336)
             window=self.root/'window'
+            future=lan.time.time()+86400
+            os.utime(window,(future,future))
+            lan.review_headroom(self.root,336,2887,800,102,False)
+            self.assertLess(window.stat().st_mtime,lan.time.time()+1)
+            self.assertEqual(capacity()[-1],336)
             os.utime(window,(1,1))
             lan.review_headroom(self.root,336,2887,800,102,False)
             self.assertEqual(capacity()[-1],336)
@@ -745,6 +774,14 @@ class Refresh(unittest.TestCase):
             swap.write_text(str(4*lan.MIB))
             lan.review_headroom(self.root,336,2887,800,102,False)
             self.assertEqual(capacity()[-1],336)
+            swap.write_text('0')
+            def growing_during_inspection(*args):
+                swap.write_text(str(4*lan.MIB))
+                return props
+            with patch.object(lan,'command',side_effect=growing_during_inspection):
+                lan.review_headroom(self.root,336,2887,800,102,False)
+            self.assertEqual(capacity()[-1],336)
+            self.assertTrue(window.exists())
             swap.write_text('0')
             lan.review_headroom(self.root,336,2887,800,102,False)
             self.assertEqual(capacity()[-1],272)
