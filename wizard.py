@@ -653,10 +653,10 @@ def panel_prompt(facts, primary, current='', peer='', *, review=note):
             options.append((f'{label} · {dev} · {panel_access.tunnel_name(dev)} · {scope}',digits))
         if any(a.network.prefixlen < 32 for _,a in tunnels):
             hints.append(('For one Teleport client, type its IP.','accent'))
-        hints.append(('Pick one VPN entry alone to keep LAN access.','muted'))
+        hints.append(('Pick VPN alone to keep saved LAN access.','muted'))
     elif current:
         hints.append(('No eligible WireGuard or Teleport clients.','muted'))
-    hints.append(('Enter network numbers or IPs separated by commas.','plain'))
+    hints.append(('Use commas for LANs. Only one VPN entry.' if tunnels else 'Enter network numbers or IPs separated by commas.','plain'))
     if current:
         hints.append(('all  Eligible LANs now, including allowed guests.','gold'))
         hints.append(('New VLANs are not added automatically.','gold'))
@@ -2884,6 +2884,12 @@ def ipv6_info(ssh):
                 or not isinstance(row['reason'],str)
                 or row['reason'] not in (*IPV6_REASONS,'ready')
                 or not re.fullmatch('[A-Za-z0-9_.-]{1,15}',row['dev'])):raise ValueError()
+        if type(row.get('marked_dns',False)) is not bool:raise ValueError()
+        if 'busy_port' in row and (type(row['busy_port']) is not int or
+                                   not 1024<=row['busy_port']<=65535):raise ValueError()
+        if 'nat_chain' in row and (not isinstance(row['nat_chain'],str) or
+                                   not re.fullmatch('UBIOS_[A-Z0-9_]{1,22}',row['nat_chain'])):
+            raise ValueError()
         if row['network']!='' and str(ip.IPv4Network(row['network']))!=row['network']:raise ValueError()
         if row['address']!='':
             v6=ip.IPv6Interface(row['address'])
@@ -2911,10 +2917,22 @@ def ipv6_lines(rows,verified,*,compact=0):
         else:
             status='Active' if row['enabled'] and verified=='yes' else 'Check required' if row['enabled'] else 'Available'
             tone='green' if status=='Active' else 'gold'
+        if reason=='conflict':
+            if row.get('busy_port'):
+                status=f"Port {row['busy_port']} in use"
+            elif row.get('nat_chain'):
+                status='NAT conflict · '+row['nat_chain']
+        marked=reason=='ready' and row.get('marked_dns') and not waiting
         line=label+' · '+status
         if reason=='ready' and not waiting:line+=' · '+str(ip.IPv6Interface(row['address']).ip)
+        if marked:line+=' · UniFi keeps marked DNS'
         if compact and len(line)>compact:
-            if not waiting:status=short.get(reason,status)
+            if reason=='conflict' and row.get('nat_chain'):
+                status='NAT '+row['nat_chain'].removeprefix('UBIOS_')
+                if len(status)>compact-6:status='NAT conflict'
+            elif marked and not row.get('check_route'):
+                status='Marked DNS → UniFi'
+            elif not waiting and not row.get('busy_port'):status=short.get(reason,status)
             room=compact-len(status)-3
             if len(label)>room:label=selector.fit(row['dev'],room)
             line=label+' · '+status
@@ -2941,7 +2959,10 @@ def ipv6_summary(ssh):
                 detail(row['network'] or row['dev'],str(ip.IPv6Interface(row['address']).ip),'accent')
         else:
             note('Find each router address in AdGuard Home → IPv6 DNS.',tone='muted')
-        note('Clients using another IPv6 DNS server bypass AdGuard for those queries.',tone='muted')
+        if any(row.get('marked_dns') for row in active):
+            note('UniFi keeps marked DNS. Test filtering from a client on each uplink.',tone='gold')
+        else:
+            note('Clients using another IPv6 DNS server bypass AdGuard for those queries.',tone='muted')
     elif verified=='no' or any(row['enabled'] or row['reason']=='ready' for row in rows):
         note('IPv6 filtering unconfirmed. Open AdGuard Home → IPv6 DNS.',tone='gold')
     elif rows and all(row['reason']=='partial' for row in rows):

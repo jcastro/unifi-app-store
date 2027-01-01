@@ -713,6 +713,28 @@ class DNSChains(unittest.TestCase):
         self.assertEqual(steps,[15,15,15,15,3,3,15,15])
         self.assertEqual(changes,[(['br0','br1'],53),(['br1'],53),(['br0','br1'],1053),(['br0','br1'],53)])
 
+    def test_watch_rechecks_group_types_even_with_identical_iptables(self):
+        zone=self.row['zone']
+        row=dict(dev='br4',addr='172.22.4.1/24',src='172.22.4.0/24',zone=zone)
+        self.rules[lan.HOOK]=[['-i','br4','-j',zone]]
+        self.rules[zone]=['-m set --match-set UBIOS_clients src -m set --match-set gateways dst -j DROP'.split(),
+                          ['-j','ACCEPT']]
+        kind='hash:net'
+        def query(tool,operation,name,*args):
+            self.assertEqual(tool,'ipset')
+            if operation=='save':return 'create gateways list:set size 8\nadd gateways child\n'
+            if name=='gateways':return 'Name: gateways\nType: list:set\nNumber of entries: 1\n'
+            return f'Name: child\nType: {kind}\n'
+        with patch.object(lan,'available',return_value=[('br4',row['addr'])]), \
+                patch.object(lan,'command',side_effect=query):
+            previous=lan.check_policy([row],1053,apply=True)
+            previous=lan.check_policy([row],1053,apply=True,previous=previous)
+            kind='bitmap:port'
+            with self.assertRaisesRegex(ValueError,'DNS deny'):
+                lan.check_policy([row],1053,apply=True,previous=previous)
+            kind='hash:net'
+            lan.check_policy([row],1053,apply=True,previous=previous)
+
     def test_watch_rechecks_after_expiry_or_any_inventory_change(self):
         zone=self.row['zone']
         row=dict(dev='br4',addr='172.22.4.1/24',src='172.22.4.0/24',zone=zone)

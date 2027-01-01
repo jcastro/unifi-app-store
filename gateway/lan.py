@@ -84,26 +84,69 @@ def client_set(name):
     return re.fullmatch(r'UBIOS_[A-Za-z0-9_.-]{1,25}',name) is not None
 
 
-def set_type(name):
-    """Consult kernel metadata only. Never list clients or infer access from membership."""
+def set_metadata(name):
+    """Read kernel metadata only. Never infer access from client membership."""
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,30}',name):
-        return ''
+        return '', ''
     try:
         info=command('ipset','list',name,'-terse')
     except (OSError,RuntimeError,sp.SubprocessError):
-        return ''
-    if re.findall(r'^Name: (\S+)$',info,re.M)!=[name]:return ''
+        return '', ''
+    if re.findall(r'^Name: (\S+)$',info,re.M)!=[name]:return '', ''
     kinds=re.findall(r'^Type: (\S+)$',info,re.M)
-    return kinds[0] if len(kinds)==1 else ''
+    return (kinds[0],info) if len(kinds)==1 else ('','')
 
 
-def guard_selector(name,direction,same_address):
+def set_type(name,sets=None):
+    if sets is None:return set_metadata(name)[0]
+    if name not in sets:sets[name]=set_metadata(name)
+    return sets[name][0]
+
+
+def address_group(name,info,sets):
+    """Validate a small list:set by its child types, not today's IP contents."""
+    counts=re.findall(r'^Number of entries: ([0-9]{1,2})$',info,re.M)
+    if len(counts)!=1 or not 1<=int(counts[0])<=16:return False
+    try:
+        lines=command('ipset','save',name).splitlines()
+    except (OSError,RuntimeError,sp.SubprocessError):
+        return False
+    if len(lines)!=1+int(counts[0]) or lines[0].split()[:3]!=['create',name,'list:set']:
+        return False
+    children=set()
+    for line in lines[1:]:
+        fields=line.split()
+        if len(fields)!=3 or fields[:2]!=['add',name] or fields[2] in children:return False
+        child=fields[2]
+        children.add(child)
+        if child==name:return False
+        kind=set_type(child,sets)
+        # Both IP families have the same invariance. Do not ignore a child
+        # on guessed family, or accept a port, tuple or another list here.
+        if kind not in ('hash:ip','hash:net'):return False
+    return True
+
+
+def guard_selector(name,direction,same_address,*,sets=None,permit_port=None):
     # A generated set name is not proof of what it matches. In particular a
     # destination selector could be a port, which changes during redirection.
     if direction=='src' and client_set(name):return 'client'
     if direction not in ('src','src,src','dst','src,dst'):return ''
     if 'dst' in direction and not same_address:return ''
-    kind=set_type(name)
+    kind=set_type(name,sets)
+    if sets is not None and direction in ('src','dst'):
+        if kind=='list:set':
+            if ('verified',name) not in sets:
+                if not address_group(name,sets[name][1],sets):return ''
+                sets['verified',name]=True
+            return 'client' if direction=='src' else 'destination'
+        if kind=='bitmap:port' and direction=='dst' and permit_port is not None:
+            # Port groups are never grants. A prior exception cannot admit
+            # translated DNS if its configured range excludes that port.
+            ranges=re.findall(r'^Header: range ([0-9]{1,5})-([0-9]{1,5})(?: |$)',sets[name][1],re.M)
+            if len(ranges)==1:
+                lo,hi=map(int,ranges[0])
+                if lo<=hi<=65535 and not lo<=permit_port<=hi:return 'excluded-port'
     if direction=='src' and kind in ('hash:ip','hash:net','hash:mac','bitmap:ip'):
         return 'client'
     if direction=='src,src' and kind in ('hash:ip,mac','bitmap:ip,mac'):
@@ -135,7 +178,7 @@ def guarded_exception(rule,scope):
     return 'unrelated' if original in exception else 'preserved'
 
 
-def dns_deny_effect(rule,proto,scope):
+def dns_deny_effect(rule,proto,scope,*,sets=None):
     """Return 'unrelated', 'preserved' or None when safety cannot be established.
 
     A source set may change while the watcher is asleep. Never infer permission
@@ -156,10 +199,10 @@ def dns_deny_effect(rule,proto,scope):
             len(action)==3 and action[:2]==['REJECT','--reject-with'] and
             re.fullmatch(r'[a-z0-9-]+',action[2])):
         return None
-    return dns_match_effect(rule[:start],proto,scope)
+    return dns_match_effect(rule[:start],proto,scope,sets=sets)
 
 
-def dns_match_effect(match,proto,scope,*,permit=False):
+def dns_match_effect(match,proto,scope,*,permit=False,sets=None):
     """Prove that a client block stays effective or that an earlier allow cannot expand."""
     dev,source,original,target,port=scope
     fields=iter(match)
@@ -173,7 +216,9 @@ def dns_match_effect(match,proto,scope,*,permit=False):
             if option=='-m':
                 if value=='set':
                     if next(fields)!='--match-set':return None
-                    kind=guard_selector(next(fields),next(fields),original==target)
+                    kind=guard_selector(next(fields),next(fields),original==target,
+                                        sets=sets,permit_port=port if permit else None)
+                    if kind=='excluded-port':after=False
                     if not kind or kind in seen:return None
                     seen.add(kind)
                     continue
@@ -271,7 +316,7 @@ def direct_dns_grant(rule,proto):
     return fields in (['--dport','53'],['--destination-port','53'])
 
 
-def privilege(chain,proto,entries=None,*,scope=None):
+def privilege(chain,proto,entries=None,*,scope=None,sets=None):
     # Only a plain permit for DNS qualifies. Never jump ahead of a block.
     if entries is None:entries=rules('filter',chain)
     permits=[]
@@ -293,14 +338,14 @@ def privilege(chain,proto,entries=None,*,scope=None):
             continue
         if action in ('LOG','NFLOG'):
             continue
-        effect=dns_deny_effect(r,proto,scope) if action in ('DROP','REJECT') else None
+        effect=dns_deny_effect(r,proto,scope,sets=sets) if action in ('DROP','REJECT') else None
         if effect=='unrelated':continue
         if effect=='preserved':
             # A permit for the translated port ahead of a quarantine could
             # let a blocked client reach the resolver. Check each permit once.
             if scope and permits:
                 for pos,prior in permits:
-                    if prior[-2:]!=['-j','ACCEPT'] or not dns_match_effect(prior[:-2],proto,scope,permit=True):
+                    if prior[-2:]!=['-j','ACCEPT'] or not dns_match_effect(prior[:-2],proto,scope,permit=True,sets=sets):
                         raise ValueError(f'Check the {proto.upper()} allowance before the client block for {scope[0]} · {chain} rule {pos} ({policy_hint(prior)})')
                 permits.clear()
             continue
@@ -310,10 +355,11 @@ def privilege(chain,proto,entries=None,*,scope=None):
     raise ValueError(f'Missing direct DNS allowance · {chain}')
 
 
-def dns_access(row,parsed,port,proto,entries=None):
+def dns_access(row,parsed,port,proto,entries=None,*,sets=None):
     addr,source=parsed
     target=ip.IPv4Address(row['target']) if 'target' in row else addr.ip
-    return privilege(row['zone'],proto,entries,scope=(row['dev'],source,addr.ip,target,port))
+    return privilege(row['zone'],proto,entries,scope=(row['dev'],source,addr.ip,target,port),
+                     sets={} if sets is None else sets)
 
 
 def unreachable_dns_links(entries):
@@ -742,6 +788,9 @@ def check_policy(rows,port,apply=False,verify=False,*,previous=None,live=None,at
                 'DNS redirect is unreachable. Check the end of the UniFi NAT rules.')
     # Validate the entire selection before writing the first redirect. A later
     # network in the same zone may be subject to a different source policy.
+    # Set membership can change without altering either iptables listing.
+    # Share metadata across protocols and LANs, but never across watcher ticks.
+    sets={}
     positions={}
     unreachable={name for chain in zones if chain!=HOOK for name in unreachable_dns_links(permissions[chain])}
     for row,addr in zip(rows,parsed):
@@ -749,7 +798,7 @@ def check_policy(rows,port,apply=False,verify=False,*,previous=None,live=None,at
         require(zone(dev,permissions[HOOK])==row['zone'],
                 f'The UniFi firewall zone has changed · {dev}')
         for proto in PROTOS:
-            positions[dev,proto]=dns_access(row,addr,port,proto,permissions[row['zone']])
+            positions[dev,proto]=dns_access(row,addr,port,proto,permissions[row['zone']],sets=sets)
             if unreachable and positions[dev,proto]:
                 require(chain_id(pairs[dev,proto][0]) not in unreachable,
                         f'The {proto.upper()} DNS allowance is unreachable · {dev}')
@@ -774,7 +823,7 @@ def check_policy(rows,port,apply=False,verify=False,*,previous=None,live=None,at
             else:
                 reserve(nat_rule,data['nat'])
                 reserve(allow,data['filter'])
-    if apply and not changed:
+    if apply and not changed and not sets:
         return key,now
 
 PROBE_NAME='dns-healthcheck.test'
@@ -1209,7 +1258,9 @@ def ipv6_nat_paths(listing):
             if field=='--comment':
                 next(fields,None)
             elif field in ('-j','-g'):
-                paths.setdefault(chain,[]).append((conditions,next(fields,''),field=='-g'))
+                target=next(fields,'')
+                args=list(fields) if target=='REDIRECT' else ()
+                paths.setdefault(chain,[]).append((conditions,target,field=='-g',args))
                 break
             else:
                 conditions.append(field)
@@ -1261,11 +1312,42 @@ def ipv6_dns_match(conditions,dev,addr,proto):
     return True if certain else None
 
 
-def ipv6_nat_conflict(paths,dev,address):
-    return native_nat_conflict(paths,dev,ip.IPv6Interface(address))
+def ipv6_uplink_redirect(fields,args,proto,port):
+    """Recognize only positive, masked or exact UniFi uplink redirects to local DNS."""
+    if (len(args)!=2 or args[0]!='--to-ports' or not re.fullmatch(r'[1-9][0-9]{3,4}',args[1])
+            or not 1024<=int(args[1])<=65535 or int(args[1])==port):
+        return False
+    if fields[:2]!=['-p',proto]:return False
+    # Match order varies across ip6tables releases. No negations or extra selectors.
+    modules=set()
+    i=2
+    while i<len(fields):
+        if fields[i:i+2]==['-m','comment']:
+            i+=2
+            continue
+        if i+4>len(fields) or fields[i]!='-m':return False
+        module,option,value=fields[i+1:i+4]
+        if module in modules:return False
+        if module==proto:
+            if (option,value)!=('--dport','53'):return False
+        elif module=='addrtype':
+            if (option,value)!=('--dst-type','LOCAL'):return False
+        elif (module=='mark' and option=='--mark' and
+              re.fullmatch('0x[0-9a-f]{1,8}(/0x[0-9a-f]{1,8})?',value)):
+            number,_,mask=value.partition('/')
+            mark=int(number,16)
+            if not mark or (mark & int(mask or 'ffffffff',16))!=mark:return False
+        else:return False
+        modules.add(module)
+        i+=4
+    return modules=={proto,'addrtype','mark'}
 
 
-def native_nat_conflict(paths,dev,addr):
+def ipv6_nat_conflict(paths,dev,address,port=None,details=None):
+    return native_nat_conflict(paths,dev,ip.IPv6Interface(address),port,details)
+
+
+def native_nat_conflict(paths,dev,addr,port=None,details=None):
     """Only follow chains reachable by DNS to this router. Never change UniFi rules."""
     if not paths:return False
     for proto in PROTOS:
@@ -1275,13 +1357,21 @@ def native_nat_conflict(paths,dev,addr):
             chain=pending.pop()
             if chain in seen:continue
             seen.add(chain)
-            for conditions,target,goto in paths.get(chain,()):
+            for conditions,target,goto,args in paths.get(chain,()):
                 # WireGuard rules explicitly skip all non-zero routing marks.
                 # A native PBR redirect requiring a mark keeps its priority.
                 if addr.version==4 and wg_marked_only(conditions):continue
                 match=ipv6_dns_match(conditions,dev,addr,proto)
                 if match is False:continue
                 if target in ('DNAT','REDIRECT','NETMAP','ACCEPT','DROP','REJECT','QUEUE','NFQUEUE'):
+                    # ipv6_redirects requires UniFi's hook first. Its matching REDIRECT
+                    # terminates NAT before our rules. Unmatched packets still reach us.
+                    if (addr.version==6 and port is not None and chain=='UBIOS_WF_PRE_JUMP' and target=='REDIRECT'
+                            and not goto and ipv6_uplink_redirect(conditions,args,proto,port)):
+                        if details is not None:details['marked_dns']=True
+                        continue
+                    if details is not None and re.fullmatch('UBIOS_[A-Z0-9_]{1,22}',chain):
+                        details['nat_chain']=chain
                     return True
                 if target in paths:pending.append(target)
                 if match and (goto or target=='RETURN'):break
@@ -1587,6 +1677,7 @@ def ipv6_inventory(rows,records,port,*,reselect=False,preview=False):
     for row,(addr,source) in zip(rows,parsed):
         dev=row['dev']
         expected=selected.pop(dev,None)
+        details={}
         current=''
         try:
             if source!=addr.network:
@@ -1616,9 +1707,11 @@ def ipv6_inventory(rows,records,port,*,reselect=False,preview=False):
                     reason='stale'
                 elif not 1024<=port<=65535:
                     reason='unavailable'
-                elif (ipv6_nat_conflict(paths,dev,current) or
-                      ipv6_conflict(current,port,listeners,expected==current) or
+                elif (ipv6_conflict(current,port,listeners,expected==current) or
                       not records and any((proto,f'[::1]:{port}') in listeners for proto in PROTOS)):
+                    details['busy_port']=port
+                    reason='conflict'
+                elif ipv6_nat_conflict(paths,dev,current,port,details):
                     reason='conflict'
                 elif not ipv6_native(str(ip.IPv6Interface(current).ip),dev,listeners):
                     reason='dns'
@@ -1637,6 +1730,8 @@ def ipv6_inventory(rows,records,port,*,reselect=False,preview=False):
             report['orphaned']=True
         report['networks'].append(dict(dev=dev,network=str(addr.network),
                 address=current if reselect else expected or current,reason=reason,enabled=bool(expected)))
+        if reason in ('conflict','ready'):
+            report['networks'][-1].update(details)
         if expected and reason=='ready' and ipv6_route_warning(current,diagnostics):
             report['networks'][-1]['check_route']=True
         if waiting and not reselect:report['networks'][-1]['waiting']=True
@@ -1726,7 +1821,9 @@ def ipv6_check(rows,records,port,*,apply,previous=None,live=None,cold=False,repo
         try:
             error=location_error(row,*parse_row(row),locations)
             if error:raise ValueError(f'{error} · {dev}')
-            require(not ipv6_nat_conflict(paths,dev,r['address']),'UniFi already handles IPv6 DNS')
+            details={}
+            if ipv6_nat_conflict(paths,dev,r['address'],port,details):
+                raise ValueError('UniFi already handles IPv6 DNS · '+details.get('nat_chain','NAT conflict'))
             ipv6_policy(row,entries,r['address'],port)
         except ValueError as error:
             if not isolate:raise

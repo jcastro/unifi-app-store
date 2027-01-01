@@ -59,6 +59,12 @@ The gateway menu shows the network, interface, firewall zone and DHCP name when 
 
 Keep the selection unchanged to [check DHCP](installation.md#check-dns-before-changing-dhcp) without applying changes. Manage [Tailscale DNS](tailscale.md#dns) separately.
 
+### IPv6 DNS on multi-WAN gateways
+
+Under **AdGuard Home → IPv6 DNS**, a busy port means a listener is already using that port. A NAT conflict names the UniFi chain when available. Leave routing and firewall policies in place.
+
+If the menu says **UniFi keeps marked DNS**, requests matching UniFi’s uplink redirects still use UniFi. Other queries to the listed router address can reach AdGuard. Test from a LAN client on each uplink. An active listener alone cannot confirm how that client’s traffic is routed.
+
 ## WireGuard DNS
 
 Use AdGuard Home on a phone or laptop connected to the built-in UniFi WireGuard server. This is **off by default**, even if you filter every LAN.

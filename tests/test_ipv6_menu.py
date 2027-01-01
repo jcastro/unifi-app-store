@@ -362,6 +362,32 @@ show
         self.command.assert_called_once()
         self.execute.assert_not_called()
 
+    def test_ipv6_diagnostics_for_marked_traffic_and_conflicts(self):
+        eligible=dict(network(),marked_dns=True)
+        conflict=network(1,'conflict')
+        rows=[eligible,dict(conflict,nat_chain='UBIOS_WF_PRE_JUMP'),dict(conflict,busy_port=1053)]
+        self.command.return_value=report(*rows)
+        self.assertEqual(w.ipv6_info([])[2],rows)
+        normal=[line for line,_ in w.ipv6_lines(rows,'off')]
+        compact=[line for line,_ in w.ipv6_lines(rows,'off',compact=26)]
+        self.assertIn('UniFi keeps marked DNS',normal[0])
+        self.assertIn('UBIOS_WF_PRE_JUMP',normal[1])
+        self.assertIn('Port 1053 in use',normal[2])
+        self.assertIn('Marked DNS',compact[0])
+        self.assertIn('WF_PRE_JUMP',compact[1])
+        self.assertIn('1053',compact[2])
+        self.assertTrue(all(len(line)<=26 for line in compact))
+        self.command.return_value=report(dict(eligible,enabled=True),state='yes')
+        w.ipv6_summary([])
+        self.assertIn('Test filtering from a client on each uplink',self.text())
+
+    def test_ipv6_diagnostics_never_display_arbitrary_gateway_strings(self):
+        for detail in (dict(nat_chain='UBIOS_X\n'),dict(nat_chain='UBIOS_X; echo hi'),
+                       dict(busy_port=True),dict(busy_port='1053'),dict(busy_port=65536),dict(marked_dns=1)):
+            self.command.return_value=report(dict(network(),**detail))
+            with self.subTest(detail=detail),self.assertRaises(ValueError):
+                w.ipv6_info([])
+
     def test_minimum_terminal_shows_distinct_causes_and_focused_back(self):
         for reason,label in (("missing","No IPv6 address"),("dns","No UniFi IPv6 DNS"),
                              ("stale","LAN changed"),("unavailable","Check unavailable")):

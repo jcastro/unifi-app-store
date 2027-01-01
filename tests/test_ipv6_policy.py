@@ -480,6 +480,88 @@ class IPv6Policy(unittest.TestCase):
         self.assertEqual(len(self.fw.targets),4)
         self.assertTrue(all(t=='nat' and c=='PREROUTING' and 'br5' in r for t,_,c,r in self.fw.changes))
 
+    def uplink_rules(self):
+        nat=self.fw.rules['nat']
+        nat['UBIOS_PREROUTING_JUMP']=[['-j','UBIOS_WF_PRE_JUMP']]
+        rules=nat['UBIOS_WF_PRE_JUMP']=[]
+        for mark,port in (('0x21940000/0x3ffe0000','20201'),('0x21960000/0x3ffe0000','20202')):
+            for proto in ('udp','tcp'):
+                rules.append(['-p',proto,'-m',proto,'--dport','53','-m','addrtype','--dst-type','LOCAL',
+                              '-m','mark','--mark',mark,'-j','REDIRECT','--to-ports',port])
+        return rules
+
+    def test_marked_uplink_redirects_keep_priority_on_both_protocols(self):
+        rules=self.uplink_rules()
+        rules[0][6:14]=rules[0][10:14]+rules[0][6:10]
+        rules[1][13]='0x200'
+        rules[1][2:2]=['-m','comment','--comment','UniFi --mark extra']
+        before=json.dumps(rules)
+        self.assertEqual(self.cli('auto'),[record()])
+        row=self.cli('info')['networks'][0]
+        self.assertEqual(row['reason'],'ready')
+        self.assertTrue(row['marked_dns'])
+        self.assertFalse(self.fw.changes)
+        self.start()
+        lan.watch_ipv6(self.rows,PORT)
+        self.cli('verify')
+        self.assertEqual(self.fw.rules['nat']['PREROUTING'][0],['-j','UBIOS_PREROUTING_JUMP'])
+        self.assertEqual(len(self.fw.targets),2)
+        self.cli('clear')
+        self.assertEqual(json.dumps(rules),before)
+        self.assertFalse(self.fw.targets)
+        self.assertFalse(any(c[-1] in ('20201','20202') for c in self.fw.flows))
+
+    def test_uncertain_uplink_redirects_still_conflict_and_report_chain(self):
+        for proto in ('udp','tcp'):
+            for mark in ('0x0','0x0/0x10','0x1/0x0','0x2/0x1','0x100000000','0x1/0x1f00000000',
+                         '0x3/0x1','0x1/', '0xa/unknown', 'bad'):
+                with self.subTest(proto=proto,mark=mark):
+                    rules=self.uplink_rules()
+                    rules[2+int(proto=='tcp')][13]=mark
+                    row=self.cli('info')['networks'][0]
+                    self.assertEqual(row['reason'],'conflict')
+                    self.assertEqual(row['nat_chain'],'UBIOS_WF_PRE_JUMP')
+                    self.assertNotIn('busy_port',row)
+                    self.assertFalse(self.cli('auto'))
+        rule=self.uplink_rules()[0]
+        for unknown in [rule[:12]+['!']+rule[12:],rule[:6]+rule[10:],rule[:10]+rule[14:],
+                        rule[:6]+['-m','set','--match-set','opaque','src']+rule[6:],
+                        rule[:14]+['-j','DNAT','--to-destination','[fd42:16::8]:53'],
+                        rule[:-1]+['1053'],rule[:-1]+['20201-20203'],rule[:-1]+['65536'],rule[:-2],
+                        rule[:-2]+['--to-ports','20201','--random'],rule[:10]+rule[6:]]:
+            with self.subTest(unknown=unknown):
+                self.uplink_rules().append(unknown)
+                self.assertFalse(self.cli('auto'))
+        nat=self.fw.rules['nat']
+        nat['UBIOS_PREROUTING_JUMP']=[['-j','OTHER']]
+        nat['OTHER']=[rule]
+        self.assertFalse(self.cli('auto'))
+        self.assertFalse(self.fw.changes)
+
+    def test_uplink_policy_changes_are_not_cached_as_safe(self):
+        rules=self.uplink_rules()
+        self.start()
+        lan.watch_ipv6(self.rows,PORT)
+        previous=lan.watch_ipv6(self.rows,PORT)
+        rules.append(['-p','tcp','--dport','53','-j','REDIRECT','--to-ports','20202'])
+        with self.assertRaisesRegex(ValueError,'UBIOS_WF_PRE_JUMP'):
+            lan.watch_ipv6(self.rows,PORT,previous)
+        self.assertFalse(self.fw.targets)
+        rules.pop()
+        lan.watch_ipv6(self.rows,PORT)
+        self.cli('verify')
+        self.assertEqual(len(self.fw.targets),2)
+
+    def test_busy_port_report_is_distinct_from_native_dns_redirect(self):
+        self.uplink_rules()
+        self.fw.listen('::1')
+        row=self.cli('info')['networks'][0]
+        self.assertEqual(row['reason'],'conflict')
+        self.assertEqual(row['busy_port'],PORT)
+        self.assertNotIn('nat_chain',row)
+        self.assertFalse(self.cli('auto'))
+        self.assertFalse(self.fw.changes)
+
     def test_native_dns_match_respects_interface_protocol_address_port_and_negation(self):
         jump='UBIOS_PREROUTING_JUMP'
         table=self.fw.rules['nat']

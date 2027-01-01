@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.8.26](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.26) · 2027-01-01
+
+**AdGuard DNS on segmented and dual-WAN networks**
+
+- Recognize supported mixed IPv4 and IPv6 address groups in scoped firewall restrictions. Keep native blocks in place and fall back to UniFi DNS when the rules cannot be verified.
+- Keep UniFi's marked IPv6 DNS redirects on each uplink. Eligible unmarked queries can reach AdGuard. Check filtering from a client on each uplink.
+- Distinguish a busy IPv6 port from a conflicting NAT rule and show the chain when available.
+- Clarify that dashboard access supports one WireGuard client at a time. DNS access is independent.
+
 ## [1.8.25](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.25) · 2027-01-01
 
 **AdGuard dashboard over WireGuard**

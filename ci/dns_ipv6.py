@@ -142,7 +142,7 @@ def check_order(fixture,ns):
     print('IPv6 DNS · terminal NAT rule detected, native and filtered answers verified')
 
 
-def check(fixture,ns,mode,*,source_port=53535):
+def check(fixture,ns,mode,*,source_port=53535,peer=PEER):
     if not fixture:return
     (udp,tcp),before=fixture
     if mode=='cleanup':
@@ -151,7 +151,7 @@ def check(fixture,ns,mode,*,source_port=53535):
         print('AdGuard IPv6 · AAAA over UDP/TCP, protected port, fallback, recovery and cleanup passed')
         return
     if mode=='filtered':lan.main('ipv6-verify')
-    with sp.Popen(['nsenter','-t',ns,'-n',sys.executable,'-Ic',CLIENT,GW,PEER,mode,str(source_port)]) as proc:
+    with sp.Popen(['nsenter','-t',ns,'-n',sys.executable,'-Ic',CLIENT,GW,peer,mode,str(source_port)]) as proc:
         if mode=='native':
             q,addr=udp.recvfrom(1024)
             udp.sendto(answer(q),addr)
@@ -161,3 +161,45 @@ def check(fixture,ns,mode,*,source_port=53535):
                 data=answer(f.read(int.from_bytes(f.read(2),'big')))
                 conn.sendall(len(data).to_bytes(2,'big')+data)
         assert proc.wait(timeout=10)==0,mode
+
+def check_uplink(fixture,ns):
+    """Native NAT owns marked flows. Only new unmarked traffic should hit AdGuard."""
+    if not fixture:return
+    chain='UBIOS_WF_PRE_JUMP'
+    root='UBIOS_PREROUTING_JUMP'
+    before=tables()
+    mangle=lan.ip6t('mangle','-S')
+    with contextlib.ExitStack() as stack:
+        def add(table,parent,*args):
+            lan.ip6t(table,'-A',parent,*args)
+            stack.callback(lan.ip6t,table,'-D',parent,*args)
+        lan.ip6t('nat','-N',chain)
+        stack.callback(lan.ip6t,'nat','-X',chain)
+        add('nat',root,'-j',chain)
+        cases=[]
+        for i in (1,2):
+            sockets=[]
+            for kind in (socket.SOCK_DGRAM,socket.SOCK_STREAM):
+                sock=stack.enter_context(socket.socket(socket.AF_INET6,kind))
+                sock.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+                sock.settimeout(4)
+                sock.bind(('::',20200+i))
+                sockets.append(sock)
+            sockets[1].listen(4)
+            peer='fd73:8:cc::'+str(i+5)
+            cmd=['nsenter','-t',ns,'-n','ip','-6','addr']
+            sp.run([*cmd,'add',peer+'/64','dev','guest','nodad'],check=True)
+            stack.callback(sp.run,[*cmd,'del',peer+'/64','dev','guest'],check=True)
+            mark=hex(0x21940000+i*0x20000)
+            add('mangle','PREROUTING','-s',peer+'/128','-j','MARK','--set-mark',mark)
+            for proto in ('tcp','udp'):
+                add('nat',chain,'-p',proto,'-m',proto,'--dport','53','-m','addrtype','--dst-type','LOCAL',
+                    '-m','mark','--mark',mark+'/0x3ffe0000','-j','REDIRECT','--to-ports',str(20200+i))
+            cases.append((peer,sockets))
+        snapshot=tables()
+        for peer,servers in cases:
+            check((servers,None),ns,'native',source_port=54100,peer=peer)
+        check(fixture,ns,'filtered',source_port=54101)
+        assert tables()==snapshot
+        print('UPLINK-PASS native 20201 and 20202 over UDP and TCP, unmarked client filtered')
+    assert tables()==before and lan.ip6t('mangle','-S')==mangle

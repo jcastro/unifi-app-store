@@ -134,6 +134,26 @@ def guard_regression(ns,row,lookup):
     finally:
         lan.command('ipset','destroy',name)
 
+    # Real mixed-family groups, including a source that overlaps the selected
+    # LAN. The native restriction must still count denied UDP and TCP packets.
+    with contextlib.ExitStack() as sets:
+        for root,member in [('clients',blocked),('gateways',GW)]:
+            if not supported('ipset','create',root,'list:set'):
+                print('::warning::Scoped address group branch unavailable (list:set).')
+                return
+            sets.callback(lan.command,'ipset','destroy',root)
+            for family in ('inet','inet6'):
+                child=root+'_'+family
+                if not supported('ipset','create',child,'hash:net','family',family):
+                    print('::warning::Scoped address group branch unavailable (hash:net).')
+                    return
+                sets.callback(lan.command,'ipset','destroy',child)
+                lan.command('ipset','add',child,member if family=='inet' else 'fd73::/64')
+                lan.command('ipset','add',root,child)
+                sets.callback(lan.command,'ipset','del',root,child)
+        exercise('mixed address groups',['-m','set','--match-set','clients','src',
+                                         '-m','set','--match-set','gateways','dst','-j','DROP'])
+
 
 def api(path):
     conn=http.client.HTTPConnection('127.0.0.1',13000,timeout=3)
@@ -274,6 +294,7 @@ def run(base,uid,gid,stack):
             dns_ipv6.check(dual,ns,'filtered')
             dns_ipv6.check_quota(dual,ns)
             dns_ipv6.check_order(dual,ns)
+            dns_ipv6.check_uplink(dual,ns)
             dns_ipv6.check(dual,ns,'private')
             stop()
             # Sync replaces the whole list. The manager owns the file while

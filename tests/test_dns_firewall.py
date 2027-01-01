@@ -225,6 +225,57 @@ class FirewallTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'DNS deny'):
                 lan.dns_access(changed,lan.parse_row(changed),1053,'udp')
 
+    def test_scoped_ipv4_sets_keep_the_gateway_drop_in_front_of_dns(self):
+        """A mixed-family list is safe only while every child selects an address."""
+        row=self.rows[0]
+        source='-m set --match-set vlan_clients src'
+        target='-m set --match-set gateways dst'
+        deny=source+' '+target+' -j DROP'
+        self.policy[INTERNAL]=['-j LOG']*3+[deny,ALLOW]
+        groups={'vlan_clients':['clients4','clients6'],'gateways':['dns4','dns6']}
+        types={'clients4':'hash:net','clients6':'hash:net','dns4':'hash:net','dns6':'hash:net'}
+        port_range='53-53'
+        def query(tool,op,name,*args):
+            self.assertEqual(tool,'ipset')
+            if op=='save':
+                self.assertIn(name,groups)
+                return f'create {name} list:set size 8\n'+''.join(f'add {name} {child}\n' for child in groups[name])
+            self.assertEqual((op,args),('list',('-terse',)))
+            if name=='dns_service':return f'Name: {name}\nType: bitmap:port\nHeader: range {port_range}\n'
+            if name in groups:return f'Name: {name}\nType: list:set\nHeader: size 8\nNumber of entries: {len(groups[name])}\n'
+            if name not in types:raise RuntimeError('No such set')
+            return f'Name: {name}\nType: {types[name]}\nHeader: family inet{"6" if name.endswith("6") else ""} hashsize 1024\n'
+        with patch.object(lan,'command',side_effect=query) as cmd:
+            lan.check_policy([row],1053)
+            self.assertEqual(sum(call.args[1]=='save' for call in cmd.call_args_list),2)
+            for proto in lan.PROTOS:
+                entries=[deny.split(),f'-p {proto} --dport 53 -j ACCEPT'.split(),['-j','DROP']]
+                self.assertEqual(lan.dns_access(row,lan.parse_row(row),1053,proto,entries),3)
+                with self.assertRaisesRegex(ValueError,'Missing direct'):
+                    lan.dns_access(row,lan.parse_row(row),1053,proto,entries[:1])
+                service=f'-p {proto} -m set --match-set dns_service dst -j ACCEPT'.split()
+                port_range='53-53'
+                self.assertEqual(lan.dns_access(row,lan.parse_row(row),1053,proto,[service]+entries),4)
+                with self.assertRaisesRegex(ValueError,'Missing direct'):
+                    lan.dns_access(row,lan.parse_row(row),1053,proto,[service,deny.split()])
+                for port_range in ('0-65535','53-1053','1053-1053','53','65537-65538','53-2'):
+                    with self.subTest(port_range=port_range),self.assertRaisesRegex(ValueError,'allowance'):
+                        lan.dns_access(row,lan.parse_row(row),1053,proto,[service]+entries)
+            for bad in ([],['dns4','dns4'],['dns4','missing'],['dns4','-bad'],['dns4','vlan_clients'],['dns4 extra']):
+                with self.subTest(bad=bad),patch.dict(groups,gateways=bad),self.assertRaisesRegex(ValueError,'rule 4'):
+                    lan.check_policy([row],1053,apply=True)
+            for bad_type in ('bitmap:port','hash:ip,port','hash:ip,port,ip','hash:mac'):
+                with self.subTest(kind=bad_type),patch.dict(types,dns4=bad_type),self.assertRaisesRegex(ValueError,'rule 4'):
+                    lan.check_policy([row],1053,apply=True)
+            for unsafe in (deny.replace(' src',' ! src'),deny.replace(' dst',' dst,dst'),
+                           deny.replace(' -j DROP',' -p udp --dport 53 -j DROP')):
+                self.policy[INTERNAL]=[unsafe,ALLOW]
+                with self.assertRaisesRegex(ValueError,'DNS deny'):
+                    lan.check_policy([row],1053,apply=True)
+            shared=dict(row,target='10.93.1.1')
+            with self.assertRaisesRegex(ValueError,'DNS deny'):
+                lan.dns_access(shared,lan.parse_row(shared),1053,'udp',[deny.split(),ALLOW.split()])
+
     def test_unverified_guard_selectors_never_grant_dns_or_leak_details(self):
         key='test_group_35'
         for output in ('', 'Name: other\nType: hash:ip\n',f'Name: {key}\nType: bitmap:port\n',
