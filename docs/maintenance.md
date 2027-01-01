@@ -85,6 +85,14 @@ If an update asks you to review dashboard access, select only the networks you s
 
 Keep a management device on the list. Reserve its IP and test from both allowed and excluded devices. Dashboard access does not change DNS filtering.
 
+### WireGuard dashboard
+
+1. Open **AdGuard Home → Change dashboard access**. Choose the number next to your WireGuard client or type its tunnel IPv4 address. Choosing only that client keeps the saved LAN permissions.
+2. Review the IP and select **Apply**. Connect the VPN and open the same HTTPS URL you use on the LAN. Your client must route the gateway's LAN IP through the tunnel and UniFi must allow that HTTPS port.
+3. To remove VPN access, select only the LANs or devices you want to keep. Do this before reassigning the client IP, changing keys or rolling back to an older version.
+
+Only a dedicated /32 on a detected UniFi WireGuard server is eligible. You can have one VPN entry at a time. Choosing WireGuard replaces any Teleport entry. The store leaves firewall rules, routes, DNS and VPN profiles untouched. The running listener checks the incoming interface and source IP. The store rechecks the server and peer identities at startup and every five minutes, so a change can take effect after a delay.
+
 ### Teleport
 
 Connect through WiFiman and reopen **Change dashboard access**. Check the Teleport label before choosing a number. **One IP** allows a single address. **Subnet** includes every client in that range. To allow just one phone, type its tunnel IPv4 address. That address can be reassigned.

@@ -453,6 +453,7 @@ class Facts:
     teleport: tuple = ()
     panel_read_only: bool = False
     update_pending: bool = False
+    panel_wireguard: tuple = field(default=(), repr=False)
 
     @property
     def automatic(self):
@@ -536,6 +537,8 @@ class Facts:
                 continue
             if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}",dev):
                 raise ValueError("Unknown local zone")
+            if re.fullmatch(r"wgsrv[0-9]{1,10}", dev):
+                continue
             zones[dev]=zone if dev not in zones else None
         return cls(arch[0], interfaces, set(map(int,busy)), values("EXISTS") == ["1"],
                    apps[0], peer, link, bool(values("CUSTOM")),zones,values("TS_OPTIONS")==["1"],
@@ -550,6 +553,7 @@ class Facts:
                    unified_updates=values("UNIFIED_UPDATES")==["1"],
                    model=model,
                    teleport=tuple(values('PANEL_TELEPORT')),
+                   panel_wireguard=tuple(values('PANEL_WIREGUARD')),
                    panel_read_only=values('PANEL_ACCESS')==['read-only'],
                    update_pending=values('UPDATE_PENDING')==['1'],
                    ipv6_dns=values("IPV6_DNS")==["1"],

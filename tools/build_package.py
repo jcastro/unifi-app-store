@@ -28,6 +28,7 @@ extras/README.md extras/LICENSE extras/LICENSE-musl extras/LICENSE-Zig extras/CO
 extras/build.py extras/engine/display.c extras/upstream.tar.xz extras/terminal-arm64 extras/__init__.py extras/test_terminal.py tests/test_terminal_session.py
 tools/build_package.py
 tests/test_validation_edges.py tests/test_dns_firewall.py tests/test_dns_handoff.py tests/test_ipv6_policy.py tests/test_ipv6_settings.py tests/test_ipv6_menu.py tests/test_ipv6_recovery.py tests/test_wireguard_dns.py tests/test_wireguard_ui.py
+tests/test_wireguard_panel.py tests/test_wireguard_panel_menu.py tests/test_wireguard_panel_manager.py
 tests/test_betas.py tests/test_zerotier.py tests/test_technitium.py tests/test_child_status.py tests/test_shortcut.py tests/test_memory.py tests/test_ts_echo.py tests/test_ts_sharing.py tests/test_headscale.py tests/test_busy_views.py
 tests/test_addition.py tests/test_boot.py tests/test_catalog.py tests/test_extensions.py tests/test_compat.py tests/test_continuity.py tests/test_dhcp.py tests/test_diagnostics.py tests/test_menu.py tests/test_options.py tests/test_routed_networks.py tests/test_panel_access.py tests/test_pack.py tests/test_profiles.py tests/test_quiet_probe.py tests/test_walkthrough.py tests/test_recovery.py tests/test_release_efficiency.py tests/test_router.py tests/test_app_independence.py tests/test_ucg.py tests/test_usage.py tests/test_wizard.py tests/test_unified_updates.py
 """.split()

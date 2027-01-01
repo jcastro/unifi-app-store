@@ -584,7 +584,7 @@ doctor() {
 panel_networks() {
     # A trailing "+" in iptables is a prefix match, never a concrete LAN.
     # Only use a complete inventory and a single unconditional jump per device.
-    local rules
+    local rules tunnels peers
     if rules=$(iptables -w 3 -S UBIOS_INPUT_USER_HOOK 2>/dev/null); then
         awk '
             $1=="-A" && $2=="UBIOS_INPUT_USER_HOOK" {
@@ -596,15 +596,24 @@ panel_networks() {
             }
             END {
                 for (dev in zone)
-                    if (count[dev]==1 && dev!~/^(tlprt|teleport)[0-9]*$/ && zone[dev]~/^UBIOS_(LAN|GUEST|CUSTOM[0-9]+)_LOCAL_USER$/)
+                    if (count[dev]==1 && dev!~/^(tlprt|teleport|wgsrv)[0-9]*$/ && zone[dev]~/^UBIOS_(LAN|GUEST|CUSTOM[0-9]+)_LOCAL_USER$/)
                         print "UCG_ZONE=" dev " " zone[dev]
             }' <<< "$rules"
     fi
     lan_records | sed 's/^/UCG_LAN=/'
-    # Keep optional Teleport discovery off the DNS watcher's hot path.
+    # Dashboard tunnels are independent of DNS scope. Do not query clients
+    # without a managed panel or include a partial inventory on failure.
     if [[ -n ${D:-} && -n ${C:-} && -s $D/panel.conf && -f $C/ui/panel_access.py ]] &&
-       [[ $(wg show interfaces 2>/dev/null) =~ (^|[[:space:]])(tlprt|teleport)[0-9]*($|[[:space:]]) ]]; then
-        python3 -EsB "$C/ui/panel_access.py" teleport 2>/dev/null || true
+       tunnels=$(wg show interfaces 2>/dev/null); then
+        if [[ $tunnels =~ (^|[[:space:]])(tlprt|teleport)[0-9]*($|[[:space:]]) ]] &&
+           peers=$(python3 -EsB "$C/ui/panel_access.py" teleport 2>/dev/null) && [[ -n $peers ]]; then
+            printf '%s\n' "$peers"
+        fi
+        if [[ $tunnels =~ (^|[[:space:]])wgsrv[0-9]{1,10}($|[[:space:]]) ]] &&
+           peers=$(verify_files ui/gateway/__init__.py ui/gateway/lan.py &&
+                   timeout 4 python3 -EsB "$C/ui/panel_access.py" wireguard 2>/dev/null) && [[ -n $peers ]]; then
+            printf '%s\n' "$peers"
+        fi
     fi
 }
 
@@ -1604,7 +1613,7 @@ panel_status() {
     local addr allowed
     read -r addr allowed <"$D/panel.conf"
     panel_ready || die 'HTTPS dashboard failed to start'
-    allowed=$(printf '%s' "$allowed" | sed -E 's/teleport@([^,@]+)@([^,@]+)@/Teleport /g;s/[^,@]+@[^,@]+@//g')
+    allowed=$(printf '%s' "$allowed" | sed -E 's/wireguard@[^,@]+@[^,@]+@/WireGuard /g;s/teleport@([^,@]+)@([^,@]+)@/Teleport /g;s/[^,@]+@[^,@]+@//g')
     log "Dashboard https://${addr%/*}:$PANEL_PORT (source $allowed)"
     openssl x509 -in "$D/tls/cert.pem" -noout -fingerprint -sha256
     openssl x509 -in "$D/tls/cert.pem" -noout -checkend 0 >/dev/null || die 'HTTPS certificate expired'
@@ -2378,6 +2387,10 @@ restore_previous() {
     fi
     if has_ag && [[ -f $D/panel.conf && ! -f $D/$prev/ui/panel_access.py ]] && grep -q '@' "$D/panel.conf"; then
         die 'Previous release allows only one source. Select one management IP or network in Dashboard access before rolling back.'
+    fi
+    if has_ag && [[ -f $D/panel.conf ]] && grep -Fq ',wireguard@' "$D/panel.conf" &&
+       ! grep -Fq ',wireguard@' "$D/$prev/ui/panel_access.py"; then
+        die 'Remove WireGuard from Dashboard access before rolling back to this version.'
     fi
     if has_ag && [[ -f $D/panel.conf ]] && grep -Fq ',teleport@' "$D/panel.conf" &&
        ! grep -Fq ',teleport@' "$D/$prev/ui/panel_access.py"; then

@@ -98,14 +98,18 @@ recover_dashboard() {
     trap - EXIT
     python3 -EsB "$C/ui/panel_access.py" validate
     ensure_running "$WEB.socket"
-    # Verify the files, units and LAN policy before a Teleport rebind can
+    # Verify the files, units and LAN policy before a tunnel rebind can
     # restart the worker. A damaged dashboard must not stop other checks.
     local tunnel_rc=0
     if ! systemctl is-active --quiet "$WEB.service"; then
         systemctl start "$WEB.service"
-    elif grep -Fq ',teleport@' "$D/panel.conf"; then
+    elif grep -Eq ',(teleport|wireguard)@' "$D/panel.conf"; then
         if ! python3 -EsB "$C/ui/panel_access.py" recover-tunnel "$PANEL_PORT"; then
-            log 'Check Teleport in Dashboard access'
+            if grep -Fq ',wireguard@' "$D/panel.conf"; then
+                log 'Check WireGuard in Dashboard access'
+            else
+                log 'Check Teleport in Dashboard access'
+            fi
             tunnel_rc=1
         fi
     fi

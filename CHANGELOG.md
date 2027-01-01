@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.8.25](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.25) · 2027-01-01
+
+**AdGuard dashboard over WireGuard**
+
+- Choose one WireGuard client under **AdGuard Home → Change dashboard access**. Selecting just the client preserves LAN access. The dashboard still requires a password and UniFi must allow the connection.
+- Access stays off by default. Enabling WireGuard DNS or selecting all LANs never grants VPN access to the dashboard.
+- The store checks the server, peer and tunnel address when applying the setting, starting the dashboard and during periodic recovery. Remove access before changing a client's address or replacing its keys.
+
+Updating from 1.8.24 can briefly restart installed apps. Existing settings are preserved.
+
 ## [1.8.24](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.24) · 2027-01-01
 
 **WireGuard DNS with UniFi Honeypot**

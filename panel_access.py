@@ -25,6 +25,83 @@ UNIT = 'ucgf-panel.service'
 GUEST = 'UBIOS_GUEST_LOCAL_USER'
 TELEPORT = re.compile(r'(?:tlprt|teleport)[0-9]{0,7}')
 SUFFIX = ',teleport@'
+WG_SUFFIX = ',wireguard@'
+WG_DEVICE = re.compile(r'wgsrv[0-9]{1,10}')
+WG_ID = re.compile(r'[a-f0-9]{64}')
+
+
+def split_policy(policy):
+    if WG_SUFFIX in policy:
+        if SUFFIX in policy or policy.count(WG_SUFFIX) != 1:
+            raise ValueError('Choose just one VPN client')
+        return policy.partition(WG_SUFFIX)
+    return policy.partition(SUFFIX)
+
+
+def tunnel_name(dev):
+    return 'WireGuard' if WG_DEVICE.fullmatch(dev) else 'Teleport'
+
+
+def detect_wireguard():
+    """Only offer individual peers on native, non-overlapping UniFi servers."""
+    from gateway import lan as network
+    servers = network.wg_inventory()
+    if not servers:
+        return []
+    hooks = network.rules('filter', network.HOOK)
+    result = []
+    for server in servers:
+        dev = server['dev']
+        matches = [r for r in hooks if not network.wg_observer(r) and not network.wg_other_interface(r, dev)]
+        if matches not in ([['-i', dev, '-j', network.WG_ZONE]], [['-i', 'wgsrv+', '-j', network.WG_ZONE]]):
+            continue
+        addr = network.wg_address(server['addr'])
+        # Never request a dump, private key or preshared keys.
+        rows = network.command('wg', 'show', dev, 'allowed-ips')
+        for line in rows.splitlines():
+            key, *routes = line.replace(',', ' ').split()
+            if not re.fullmatch('[A-Za-z0-9+/]{43}=', key):
+                continue
+            clients = []
+            for route in routes:
+                if route == '(none)':
+                    continue
+                net = ip.ip_network(route)
+                if net.version == 4:
+                    clients.append(net)
+            if len(clients) != 1 or clients[0].prefixlen != 32:
+                continue
+            peer = clients[0]
+            if not peer.subnet_of(addr.network) or peer.network_address in (
+                    addr.ip, addr.network.network_address, addr.network.broadcast_address):
+                continue
+            digest = hashlib.sha256(f"{server['id']} {key} {peer}".encode()).hexdigest()
+            result.append(f'{dev} {peer} {digest}')
+            if len(result) > 64:
+                return []
+    return sorted(result)
+
+
+def peer_rows(facts):
+    for line in getattr(facts, 'panel_wireguard', ()):
+        fields = line.split()
+        if len(fields) != 3:
+            continue
+        dev, raw, identity = fields
+        if not WG_DEVICE.fullmatch(dev) or not WG_ID.fullmatch(identity) or dev in facts.zones:
+            continue
+        try:
+            peer = tunnel_address(raw)
+        except ValueError:
+            continue
+        if peer.network.prefixlen == 32:
+            yield dev, peer, identity
+
+
+def peer_identity(facts, dev, peer):
+    ids = [i for d, a, i in peer_rows(facts) if (dev, peer) == (d, a)]
+    return ids[0] if len(ids) == 1 else None
+
 
 
 def tunnel_zone(dev, rules):
@@ -108,6 +185,9 @@ def tunnel_networks(facts):
         rows.append((dev, addr))
     if len(rows) > 64:
         return []
+    peers = list(peer_rows(facts))
+    if len(peers) <= 64:
+        rows.extend((dev, peer) for dev, peer, _ in peers)
     return [(dev, a) for dev, a in rows if not any(a.network.overlaps(n) for n in local)
             and sum(a.network.overlaps(b.network) for _, b in rows) == 1]
 
@@ -115,13 +195,13 @@ def tunnel_networks(facts):
 def tunnel_source(net, addr):
     if addr.network.prefixlen == 32:
         if ip.IPv4Network(net) != addr.network:
-            raise ValueError('Choose the exact Teleport client address')
+            raise ValueError('Choose the exact VPN client address')
         return str(addr.network)
     return source(net, addr)
 
 
 def edit_policy(facts, primary, current, values):
-    """An explicit Teleport choice adds one source and retains local access."""
+    """An explicit VPN choice adds one source and retains local access."""
     if values == 'local':
         return encode(facts, primary, values)
     local = []
@@ -134,10 +214,16 @@ def edit_policy(facts, primary, current, values):
             local.append(value)
             continue
         if extra:
-            raise ValueError('Choose a single Teleport IP or subnet')
+            raise ValueError('Choose a single VPN source')
         dev, addr = match
-        extra = f'{SUFFIX}{dev}@{addr}@{tunnel_source(net, addr)}'
-    base = encode(facts, primary, ','.join(local)) if local else current.partition(SUFFIX)[0]
+        if WG_DEVICE.fullmatch(dev):
+            identity = peer_identity(facts, dev, addr)
+            if not identity:
+                raise ValueError('WireGuard client changed')
+            extra = f'{WG_SUFFIX}{dev}@{identity}@{tunnel_source(net, addr)}'
+        else:
+            extra = f'{SUFFIX}{dev}@{addr}@{tunnel_source(net, addr)}'
+    base = encode(facts, primary, ','.join(local)) if local else split_policy(current)[0]
     if extra:
         check_local(facts, primary, base)
         interfaces(primary, base + extra, facts.addresses[str(primary)][0])
@@ -234,10 +320,10 @@ def origins(policy):
 
 
 def describe(policy):
-    base, _, extra = policy.partition(SUFFIX)
+    base, _, extra = split_policy(policy)
     text = ', '.join(n.removesuffix('/32') for n in origins(base).split(','))
     if extra:
-        text += ' + Teleport ' + extra.split('@')[-1].removesuffix('/32')
+        text += ' + ' + tunnel_name(extra.partition('@')[0]) + ' ' + extra.split('@')[-1].removesuffix('/32')
     return text
 
 
@@ -264,16 +350,18 @@ def live_access(primary, policy, *, require_tunnel):
     from compat import Facts
     raw = sp.check_output([str(D/'current/manage'), 'panel-inventory'], text=True, timeout=12)
     facts = Facts.parse(raw)
-    base, sep, extra = policy.partition(SUFFIX)
+    base, sep, extra = split_policy(policy)
     dev = check_local(facts, primary, base)
     if sep:
         # Validate the canonical source and interface limit even when offline.
         # The LAN policy is already checked. Only the exact live tunnel remains.
         interfaces(primary, policy, dev)
-        tunnel, addr, _ = extra.split('@')
-        if (tunnel, ip.IPv4Interface(addr)) not in tunnel_networks(facts):
+        tunnel, addr, net = extra.split('@')
+        peer = ip.IPv4Interface(net if sep == WG_SUFFIX else addr)
+        if ((tunnel, peer) not in tunnel_networks(facts) or
+                (sep == WG_SUFFIX and peer_identity(facts, tunnel, peer) != addr)):
             if require_tunnel:
-                raise ValueError('Teleport is unavailable or has changed. Reconnect and select it again.')
+                raise ValueError(tunnel_name(tunnel) + ' is unavailable or has changed. Reconnect and select it again.')
             return dev, base
     return dev, policy
 
@@ -285,23 +373,26 @@ def validate_live(primary, policy):
 def recover_tunnel(port):
     """Rebind just the HTTPS worker when UniFi recreates a selected interface."""
     primary, policy, digest = read_config()
-    extra = policy.partition(SUFFIX)[2]
+    extra = split_policy(policy)[2]
     if not extra or not 1024 <= port <= 65535:
         return
     dev = extra.split('@', 1)[0]
-    if not TELEPORT.fullmatch(dev):
-        raise ValueError('Invalid Teleport device')
-    if dev not in dict(socket.if_nameindex()).values():
+    wireguard = split_policy(policy)[1] == WG_SUFFIX
+    if not (WG_DEVICE if wireguard else TELEPORT).fullmatch(dev):
+        raise ValueError('Invalid VPN device')
+    if not wireguard and dev not in dict(socket.if_nameindex()).values():
         return
     bound = sp.check_output(['ss', '-H', '-4', '-ltn'], text=True, timeout=4)
     endpoints = {parts[3] for row in bound.splitlines()
                  if len(parts := row.split()) >= 5 and parts[0] == 'LISTEN'}
-    if f'{primary.ip}%{dev}:{port}' in endpoints:
+    present = f'{primary.ip}%{dev}:{port}' in endpoints
+    if present and not wireguard:
         return
     # Never restart to compensate for a missing or reassigned peer, an
     # ambiguous hook, a changed LAN policy, or an unexpected socket format.
     local, verified = live_access(primary, policy, require_tunnel=False)
-    if (verified == policy and f'{primary.ip}%{local}:{port}' in endpoints
+    # Recheck both identities even when a reused IP still has a socket.
+    if ((verified == policy) != present and f'{primary.ip}%{local}:{port}' in endpoints
             and read_config()[2] == digest):
         restart()
 
@@ -345,18 +436,18 @@ def change(digest, policy):
     if current != digest:
         raise ValueError('Access changed while the menu was open. Select again.')
     dev = validate_live(primary, policy)
-    if old == policy and SUFFIX not in policy:
+    if old == policy and not split_policy(policy)[1]:
         return
     try:
         save(primary, policy)
         restart()
-        if SUFFIX in policy:
+        if split_policy(policy)[1]:
             validate_live(primary, policy)
             pid = sp.check_output(['systemctl', 'show', '-p', 'MainPID', '--value', UNIT],
                                   text=True, timeout=5).strip()
             args = Path('/proc', pid, 'cmdline').read_bytes().split(b'\0')
             if len(args) < 4 or args[1] != b'panel' or len(args[3].split(b';')) != len(interfaces(primary, policy, dev)):
-                raise ValueError('Teleport listener did not start')
+                raise ValueError(tunnel_name(split_policy(policy)[2].partition('@')[0]) + ' listener did not start')
     except (Exception, KeyboardInterrupt):
         save(primary, old)
         print('Previous dashboard settings restored.', file=sys.stderr)
@@ -366,7 +457,7 @@ def change(digest, policy):
 
 def interfaces(primary, policy, dev):
     groups = {dev: []}
-    policy, sep, extra = policy.partition(SUFFIX)
+    policy, sep, extra = split_policy(policy)
     for record in policy.removeprefix('local,').split(','):
         if '@' in record:
             device, addr, net = record.split('@')
@@ -377,9 +468,15 @@ def interfaces(primary, policy, dev):
         groups.setdefault(device, []).append(source(net, lan(addr)))
     if sep:
         device, addr, net = extra.split('@')
-        if not TELEPORT.fullmatch(device) or device in groups:
-            raise ValueError('Invalid Teleport device')
-        saved = tunnel_source(net, tunnel_address(addr))
+        if sep == WG_SUFFIX:
+            if (not WG_DEVICE.fullmatch(device) or device in groups or not WG_ID.fullmatch(addr)
+                    or tunnel_address(net).network.prefixlen != 32):
+                raise ValueError('Invalid WireGuard peer')
+            saved = str(ip.IPv4Network(net))
+        else:
+            if not TELEPORT.fullmatch(device) or device in groups:
+                raise ValueError('Invalid Teleport device')
+            saved = tunnel_source(net, tunnel_address(addr))
         if net != saved:
             raise ValueError('Invalid Teleport source')
         groups[device] = [saved]
@@ -416,7 +513,7 @@ def additional_listeners(groups, address, *, optional_tunnel=None):
 
 def prepare(dev, port):
     primary, policy, _ = read_config()
-    if SUFFIX in policy:
+    if split_policy(policy)[1]:
         bound, policy = live_access(primary, policy, require_tunnel=False)
     else:
         bound = validate_live(primary, policy)
@@ -424,7 +521,7 @@ def prepare(dev, port):
         raise ValueError('Management interface changed')
     if not 1024 <= port <= 65535:
         raise ValueError('Invalid dashboard port')
-    tunnel = policy.partition(SUFFIX)[2].partition('@')[0]
+    tunnel = split_policy(policy)[2].partition('@')[0]
     sockets = additional_listeners(interfaces(primary, policy, dev), (str(primary.ip), port),
                                    optional_tunnel=tunnel)
     if not sockets:
@@ -461,9 +558,9 @@ def prepare(dev, port):
 def listeners(primary, policy, dev, address):
     """Match by bound device, never by the order of the stored descriptors."""
     groups = interfaces(primary, policy, dev)
-    if SUFFIX in policy and os.environ.get('LISTEN_FDS') == str(len(groups) - 1):
+    if split_policy(policy)[1] and os.environ.get('LISTEN_FDS') == str(len(groups) - 1):
         # ExecStartPre skipped an absent tunnel. Every local descriptor must still match.
-        groups = interfaces(primary, policy.partition(SUFFIX)[0], dev)
+        groups = interfaces(primary, split_policy(policy)[0], dev)
     if os.environ.get('LISTEN_FDS') != str(len(groups)):
         raise ValueError('Missing or unexpected dashboard listeners')
     sockets = []
@@ -482,7 +579,7 @@ def listeners(primary, policy, dev, address):
 def same_lan_worker(port, upstream):
     """Keep an unchanged LAN proxy only when the running process and sockets agree."""
     primary, policy, digest = read_config()
-    if SUFFIX in policy or not all(1024 <= p <= 65535 for p in (port, upstream)):
+    if split_policy(policy)[1] or not all(1024 <= p <= 65535 for p in (port, upstream)):
         return False
     dev = validate_live(primary, policy)
     groups = interfaces(primary, policy, dev)
@@ -552,6 +649,9 @@ if __name__ == '__main__':
         action, *args = sys.argv[1:]
         if action == 'serve':
             serve(*args)
+        elif action == 'wireguard':
+            for record in detect_wireguard():
+                print('UCG_PANEL_WIREGUARD=' + record)
         elif action == 'teleport':
             for record in detect_teleport():
                 print('UCG_PANEL_TELEPORT=' + record)
@@ -570,5 +670,5 @@ if __name__ == '__main__':
             change(*args)
         else:
             raise ValueError('Unsupported operation')
-    except (OSError, ValueError, sp.SubprocessError) as exc:
+    except (OSError, ValueError, RuntimeError, sp.SubprocessError) as exc:
         sys.exit('HTTPS dashboard · ' + str(exc))

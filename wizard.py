@@ -568,7 +568,7 @@ def panel_pages(options,hints,*,review=False,spacer=False,pin_scope=False):
         height-=1  # A typed IPv4 address can wrap the prompt.
     if sum(map(len,groups+fields))+(3 if review else 1+spacer)<=height:
         return []
-    # Keep the effective Teleport scope in sight, even on a narrow console.
+    # Keep the selected VPN scope in sight, even on a narrow console.
     scope=groups.pop(0) if review and pin_scope else []
     if review:
         # Keep the first line of the selection alongside the warnings.
@@ -642,20 +642,20 @@ def panel_prompt(facts, primary, current='', peer='', *, review=note):
                 continue
             clients[addr] = dev
     codes = {f'E{i}':str(addr) for i,addr in enumerate(sorted(clients),1)}
-    digits=len(str(len(available)))
+    tunnels = panel_access.tunnel_networks(facts) if current else []
+    digits=len(str(len(available)+len(tunnels)))
     options=[(f'{a.network} · {facts.addresses[str(a)][0]} · router {a.ip}',digits) for a in available]
     hints=[]
-    tunnels = panel_access.tunnel_networks(facts) if current else []
     if tunnels:
         for dev,a in tunnels:
             available.append(a)
             label,scope = (a.ip,'one IP') if a.network.prefixlen == 32 else (a.network,'subnet')
-            options.append((f'{label} · {dev} · Teleport · {scope}',1))
+            options.append((f'{label} · {dev} · {panel_access.tunnel_name(dev)} · {scope}',digits))
         if any(a.network.prefixlen < 32 for _,a in tunnels):
             hints.append(('For one Teleport client, type its IP.','accent'))
-        hints.append(('Choosing only Teleport keeps your LAN access.','muted'))
+        hints.append(('Pick one VPN entry alone to keep LAN access.','muted'))
     elif current:
-        hints.append(('For Teleport, connect first and reopen this menu.','muted'))
+        hints.append(('No eligible WireGuard or Teleport clients.','muted'))
     hints.append(('Enter network numbers or IPs separated by commas.','plain'))
     if current:
         hints.append(('all  Eligible LANs now, including allowed guests.','gold'))
@@ -720,14 +720,18 @@ def panel_prompt(facts, primary, current='', peer='', *, review=note):
             note(str(exc) + '. Try again or press Ctrl+C to cancel.',tone='gold')
             continue
         if pages:next_page()
-        base,_,extra = policy.partition(panel_access.SUFFIX)
+        base,kind,extra = panel_access.split_policy(policy)
         remote = None
         if extra:
             remote = ip.IPv4Network(extra.rsplit('@',1)[-1])
             scope = f'Only {remote.network_address}' if remote.prefixlen == 32 else f'All IPs in {remote}'
-            review('Teleport · '+scope,tone='gold')
+            name = panel_access.tunnel_name(extra.partition('@')[0])
+            review(name+' · '+scope,tone='gold')
             review('LAN access · '+panel_access.describe(base),tone='green')
-            tip = 'A Teleport IP can be reassigned.' if remote.prefixlen == 32 else 'For one client, type its Teleport IP.'
+            if kind == panel_access.WG_SUFFIX:
+                tip = 'Use the same dashboard URL. Remove access before reassigning the IP.'
+            else:
+                tip = 'A Teleport IP can be reassigned.' if remote.prefixlen == 32 else 'For one client, type its Teleport IP.'
             review('UniFi must allow HTTPS to the gateway. '+tip,tone='gold')
         else:
             review('Selected access · ' + panel_access.describe(policy),tone='green')
@@ -770,7 +774,7 @@ def change_panel(ssh,facts):
     def show(page=None):
         if page is not None:
             next_page()
-            pages=panel_pages([],messages,review=True,pin_scope=panel_access.SUFFIX in policy)
+            pages=panel_pages([],messages,review=True,pin_scope=bool(kind))
             if pages:
                 page%=len(pages)
                 print(*pages[page],sep='\n')
@@ -786,14 +790,19 @@ def change_panel(ssh,facts):
     if sources is None:
         return resume_menu()
     policy = panel_access.edit_policy(facts,primary,old,sources)
-    if panel_access.SUFFIX not in policy and set(policy.split(',')) == set(old.split(',')):
+    _,kind,extra = panel_access.split_policy(policy)
+    _,old_kind,old_extra = panel_access.split_policy(old)
+    if not kind and set(policy.split(',')) == set(old.split(',')):
         show()
         note('The dashboard already allows these sources.')
         return
     short=selector.reserved_rows and selector.viewport().lines<=10
     review(('' if short else 'This replaces the current list. ')+'Omitted IPs will lose dashboard access.',tone='gold')
-    if panel_access.SUFFIX in old and panel_access.SUFFIX not in policy:
-        review('This also removes Teleport dashboard access.',tone='gold')
+    if old_kind and old_kind != kind:
+        name = panel_access.tunnel_name(old_extra.partition('@')[0])
+        review(f'This also removes {name} dashboard access.',tone='gold')
+    elif old_kind == kind == panel_access.WG_SUFFIX and old_extra != extra:
+        review('This replaces the previous WireGuard client.',tone='gold')
     review('Dashboard restart only. DNS and users unchanged.' if short else
            'Only the HTTPS dashboard will restart. DNS and users stay unchanged.')
     # A review that fits now may need pages after a resize.
