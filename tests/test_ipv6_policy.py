@@ -961,6 +961,91 @@ class IPv6Policy(unittest.TestCase):
             hooks.pop(0)
         self.assertFalse(self.fw.changes)
 
+    def mdns_policy(self):
+        self.fw.rules['filter'][LAN]=[
+            ('-p udp -m set --match-set UBIOS_mdns_ports_name src '
+             '-m set --match-set UBIOS_mdns_addresses_name dst '
+             '-m set --match-set UBIOS_mdns_ports_name dst -j ACCEPT').split(),
+            ['-m','state','--state','NEW','-j','NFLOG','--nflog-group','1'],['-j','ACCEPT']]
+
+    def test_mdns_never_grants_dns_or_hides_a_later_deny(self):
+        self.mdns_policy()
+        policy=self.fw.rules['filter'][LAN]
+        for last in ([],[['-j','DROP'],['-j','ACCEPT']],[['-j','UNKNOWN'],['-j','ACCEPT']]):
+            policy[2:]=last
+            self.assertEqual(lan.ipv6_inventory(self.rows,[],PORT)['networks'][0]['reason'],'policy')
+        self.assertFalse(self.fw.changes)
+
+    def tor_tailscale(self):
+        self.uplink_rules()
+        self.mdns_policy()
+        f=self.fw.rules['filter']
+        f['INPUT']=[['-j','ALIEN'],['-j','TOR'],['-j','ts-input'],
+                    ['-i','lo','-j','LO_IPS'],['-j','UBIOS_INPUT_JUMP']]
+        f['UBIOS_INPUT_JUMP']=[['-j','UBIOS_DNS_PBR_JUMP'],['-j',HOOK]]
+        f[HOOK].insert(0,['-i','eth1','-j','UBIOS_WAN_LOCAL_USER'])
+        f['TOR']=[['-m','set','--match-set','TOR6','src','-j','TORLOGNDROP']]
+        f['TORLOGNDROP']=[
+            ['-m','set','--match-set','TOR6_WHITELIST_SRC','src','-j','RETURN'],
+            ['-m','set','--match-set','TOR6_WHITELIST_DST','dst','-j','RETURN'],
+            ['-m','limit','--limit','1/min','-j','NFLOG','--nflog-prefix','log only',
+             '--nflog-group','3','--nflog-threshold','16'],['-j','DROP']]
+        f['ts-input']=[['-s','fd42:abcd::2/128','-i','lo','-j','ACCEPT'],
+                       ['-i','tailscale0','-j','ACCEPT'],
+                       ['-p','udp','-m','udp','--dport','41641','-j','ACCEPT']]
+        for name in ('TOR6','TOR6_WHITELIST_SRC','TOR6_WHITELIST_DST'):
+            self.fw.set_types[name]='hash:ip'
+        return f
+
+    def test_tor_tailscale_before_unifi_rechecked_with_unmodified_input_jumps(self):
+        f=self.tor_tailscale()
+        records=[record()]
+        self.assertEqual(lan.ipv6_inventory(self.rows,[],PORT)['networks'][0]['reason'],'ready')
+        self.assertFalse(self.fw.changes)
+        self.mock(lan,'ipv6_saved',return_value=records)
+        lan.ipv6_start(records,PORT)
+        self.fw.listen('::1')
+        self.fw.listen(ADDRESS)
+        lan.watch_ipv6(self.rows,PORT)
+        previous=lan.watch_ipv6(self.rows,PORT)
+        self.assertIsNotNone(previous)
+        lan.ipv6_check(self.rows,records,PORT,apply=False)
+        self.assertEqual(len(self.fw.targets),2)
+        f['TORLOGNDROP'].insert(0,['-p','udp','--dport','1053','-j','RETURN'])
+        with self.assertRaisesRegex(ValueError,'Unsupported IPv6 input policy'):
+            lan.watch_ipv6(self.rows,PORT,previous)
+        self.assertFalse(self.fw.targets)
+        self.assertEqual(len(self.fw.guards),8)
+        f['TORLOGNDROP'].pop(0)
+        lan.watch_ipv6(self.rows,PORT)
+        previous=lan.watch_ipv6(self.rows,PORT)
+        self.assertEqual(len(self.fw.targets),2)
+        f['ts-input'].append(['-j','ACCEPT'])
+        with self.assertRaisesRegex(ValueError,'Unsupported IPv6 input policy'):
+            lan.watch_ipv6(self.rows,PORT,previous)
+        self.assertFalse(self.fw.targets)
+
+    def test_tor_tailscale_never_infer_safety_from_chain_names(self):
+        f=self.tor_tailscale()
+        def rejected(port=PORT):
+            self.assertEqual(lan.ipv6_inventory(self.rows,[],port)['networks'][0]['reason'],'policy')
+        for name in self.fw.set_types:
+            with patch.dict(self.fw.set_types,{name:'bitmap:port'}):rejected()
+        for name in ('TOR','TORLOGNDROP','ts-input'):
+            with patch.dict(f,{name:[]}):rejected()
+        for name,index,invalid in [
+                ('TOR',0,['-j','TORLOGNDROP']),('TORLOGNDROP',1,['-j','RETURN']),
+                ('TORLOGNDROP',2,['-j','ACCEPT']),('TORLOGNDROP',3,['-j','RETURN']),
+                ('ts-input',1,['-i','br0','-j','ACCEPT']),
+                ('ts-input',2,['-p','udp','-m','udp','--dport','53','-j','ACCEPT']),
+                ('ts-input',2,['-p','udp','-m','udp','--dport','1053','-j','ACCEPT'])]:
+            with self.subTest(chain=name,rule=invalid):
+                copy=f[name].copy()
+                copy[index]=invalid
+                with patch.dict(f,{name:copy}):rejected()
+        rejected(41641)
+        self.assertFalse(self.fw.changes)
+
     def test_device_scoped_native_sockets_and_unifi_hooks(self):
         filters=self.fw.rules['filter']
         filters['INPUT']=[['-j','ALIEN'],['-i','lo','-j','LO_IPS'],['-j','UBIOS_INPUT_JUMP']]

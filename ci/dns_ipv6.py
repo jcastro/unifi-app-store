@@ -34,7 +34,7 @@ for kind in (socket.SOCK_DGRAM,socket.SOCK_STREAM):
         udp=kind==socket.SOCK_DGRAM
         # Reuse the same UDP tuple before, during and after recovery.
         s.bind((peer,int(source_port) if udp else 0))
-        s.settimeout(.6 if mode=='private' else 3)
+        s.settimeout(.6 if mode in ('private','blocked') else 3)
         try:
             s.connect((gw,1053 if mode=='private' else 53))
             if udp:
@@ -45,9 +45,9 @@ for kind in (socket.SOCK_DGRAM,socket.SOCK_STREAM):
                 with s.makefile('rb') as f:
                     reply=f.read(int.from_bytes(f.read(2),'big'))
         except socket.timeout:
-            if mode=='private':continue
+            if mode in ('private','blocked'):continue
             raise
-        assert mode!='private','Private DNS port was accessible'
+        assert mode not in ('private','blocked'),'Unexpected reply to restricted DNS query'
         assert reply[:2]==q[:2] and reply[2]&0x82==0x80 and not reply[3]&15
         assert reply[4:8]==b'\0\1\0\1' and reply[12:38]==q[12:]
         assert reply[38:44]==bytes.fromhex('c00c001c0001') and reply[48:50]==b'\0\x10'
@@ -70,6 +70,21 @@ def prepare(stack,ns,row,raw):
         return None,raw
     sp.run(['ip','-6','addr','add',GW+'/64','dev','br8','nodad'],check=True)
     sp.run(['nsenter','-t',ns,'-n','ip','-6','addr','add',PEER+'/64','dev','guest','nodad'],check=True)
+    # Native pre-hooks run before UniFi, inside this disposable namespace only.
+    lan.ip6t('filter','-N','ts-input')
+    lan.ip6t('filter','-A','ts-input','-s','fd42:abcd::2/128','-i','lo','-j','ACCEPT')
+    lan.ip6t('filter','-A','ts-input','-i','tailscale0','-j','ACCEPT')
+    lan.ip6t('filter','-A','ts-input','-p','udp','--dport','41641','-j','ACCEPT')
+    if tor_sets():
+        lan.ip6t('filter','-N','TOR')
+        lan.ip6t('filter','-N','TORLOGNDROP')
+        lan.ip6t('filter','-A','TOR','-m','set','--match-set','TOR6','src','-j','TORLOGNDROP')
+        for side in ('src','dst'):
+            lan.ip6t('filter','-A','TORLOGNDROP','-m','set','--match-set',
+                     'TOR6_WHITELIST_'+side.upper(),side,'-j','RETURN')
+        lan.ip6t('filter','-A','TORLOGNDROP','-j','DROP')
+        lan.ip6t('filter','-A','INPUT','-j','TOR')
+    lan.ip6t('filter','-A','INPUT','-j','ts-input')
     for table,chain,parent,match in (
             ('nat','UBIOS_PREROUTING_JUMP','PREROUTING',[]),
             ('filter',lan.HOOK,'INPUT',[]),('filter',row['zone'],lan.HOOK,['-i','br8'])):
@@ -98,6 +113,14 @@ def prepare(stack,ns,row,raw):
     return (native,before),raw
 
 
+def tor_sets():
+    if shutil.which('ipset') and all(not sp.run(['ipset','create',key,'hash:ip','family','inet6'],
+            capture_output=True,timeout=5).returncode for key in ('TOR6','TOR6_WHITELIST_SRC','TOR6_WHITELIST_DST')):
+        return True
+    print('::warning::IPv6 TOR fixture unavailable (ipset or hash:ip).')
+    return False
+
+
 def tables():
     return tuple(lan.ip6t(t,'-S') for t in ('nat','filter'))
 
@@ -124,6 +147,17 @@ def check_quota(fixture,ns):
 def check_order(fixture,ns):
     if not fixture:return
     before=tables()
+    if '-A INPUT -j TOR' in before[1]:
+        lan.command('ipset','add','TOR6',PEER)
+        try:
+            check(fixture,ns,'blocked',source_port=53539)
+            lan.command('ipset','add','TOR6_WHITELIST_DST',GW)
+            try:check(fixture,ns,'filtered',source_port=53540)
+            finally:lan.command('ipset','del','TOR6_WHITELIST_DST',GW)
+        finally:
+            lan.command('ipset','del','TOR6',PEER)
+        assert tables()==before
+        print('IPv6 DNS · TOR drop and destination exception preserved over UDP/TCP with ts-input')
     lan.ip6t('nat','-I','PREROUTING','2','-j','RETURN')
     try:
         try:

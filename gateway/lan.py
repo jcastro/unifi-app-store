@@ -1475,6 +1475,36 @@ def native_nat_conflict(paths,dev,addr,port=None,details=None):
     return False
 
 
+def ipv6_tor_policy(entries):
+    """Port-only DNAT preserves all three address matches, including live edits."""
+    links=rules('filter','TOR',entries)
+    if links!=[['-m','set','--match-set','TOR6','src','-j','TORLOGNDROP']]:return False
+    children=rules('filter','TORLOGNDROP',entries)
+    if len(children) not in (3,4) or children[-1]!=['-j','DROP']:return False
+    for rule,side in zip(children[:2],('src','dst')):
+        name='TOR6_WHITELIST_'+side.upper()
+        if rule!=['-m','set','--match-set',name,side,'-j','RETURN']:return False
+    if len(children)==4:
+        log=children[2]
+        if log[:6]!=['-m','limit','--limit','1/min','-j','NFLOG']:return False
+    return all(set_type(name)=='hash:ip' for name in ('TOR6','TOR6_WHITELIST_SRC','TOR6_WHITELIST_DST'))
+
+
+def ipv6_tailscale_policy(entries,scope):
+    """Require each Tailscale permit to miss both native and translated LAN DNS."""
+    policy=rules('filter','ts-input',entries)
+    if not policy:return False
+    for rule in policy:
+        if rule[-2:]!=['-j','ACCEPT']:return False
+        match=rule[:-2]
+        if not (match==['-i','tailscale0'] or
+                len(match)==4 and match[0]=='-s' and match[2:]==['-i','lo'] or
+                match==['-p','udp','-m','udp','--dport','41641']):return False
+        if not all(dns_match_effect(match,p,scope,permit=True)=='unrelated' for p in PROTOS):
+            return False
+    return True
+
+
 def input_path(entries,*,vpn=False,scope=None):
     # Native pre-hooks retain priority. Inspect VPN exceptions on the same
     # snapshot as the zone and listener guards, without moving any permits.
@@ -1497,6 +1527,9 @@ def input_path(entries,*,vpn=False,scope=None):
                                                else 'ucgf6-[isdp][0-9a-f]{16}',ipv6_label(item))):
                 continue
             if parent=='UBIOS_INPUT_JUMP' and rule==['-j','UBIOS_DNS_PBR_JUMP']:continue
+            if not vpn and scope and parent=='INPUT':
+                if rule==['-j','TOR'] and ipv6_tor_policy(entries):continue
+                if rule==['-j','ts-input'] and ipv6_tailscale_policy(entries,scope):continue
             if vpn:
                 if scope and parent=='UBIOS_INPUT_JUMP' and rule==['-j',WG_HONEYPOT]:
                     wg_honeypot(entries,scope)
@@ -1508,8 +1541,8 @@ def input_path(entries,*,vpn=False,scope=None):
             raise ValueError('Missing UniFi VPN input path' if vpn else 'Missing UniFi IPv6 input path')
 
 
-def ipv6_path(dev,entries):
-    input_path(entries)
+def ipv6_path(dev,entries,scope):
+    input_path(entries,scope=scope)
     hooks=rules('filter',HOOK,entries)
     for rule in hooks:
         require(len(rule)==4 and rule[0]=='-i' and rule[2]=='-j' and
@@ -1521,18 +1554,36 @@ def ipv6_path(dev,entries):
     return zone(dev,hooks)
 
 
+def mdns_before_accept(rules):
+    """The built-in mDNS permit cannot change a subsequent unconditional allow.
+
+    Never infer a port or address from a set name. Any intervening verdict
+    makes the exception unsafe, even if it looks unrelated to mDNS.
+    """
+    mdns=['-p','udp','-m','set','--match-set','UBIOS_mdns_ports_name','src',
+          '-m','set','--match-set','UBIOS_mdns_addresses_name','dst',
+          '-m','set','--match-set','UBIOS_mdns_ports_name','dst','-j','ACCEPT']
+    if not rules or rules[0]!=mdns:return False
+    for rule in rules[1:]:
+        if rule==['-j','ACCEPT']:return True
+        if '-j' not in rule or rule[rule.index('-j')+1:][:1] not in (['LOG'],['NFLOG']):return False
+    return False
+
+
 def ipv6_policy(row,entries,address,port):
     dev,chain=row['dev'],row['zone']
+    addr=ip.IPv6Interface(address)
+    scope=(dev,addr.network,addr.ip,addr.ip,port)
     require(chain!='UBIOS_GUEST_LOCAL_USER' and
-            ipv6_path(dev,entries)==chain,'Unsupported IPv6 zone')
+            ipv6_path(dev,entries,scope)==chain,'Unsupported IPv6 zone')
     # Never install an ACCEPT rule on the translated port. A DNS-only grant
     # on 53 is not enough. Reject custom policies we cannot safely interpret.
-    for rule in rules('filter',chain,entries):
+    policy=rules('filter',chain,entries)
+    for i,rule in enumerate(policy):
         if rule==['-j','ACCEPT']:
             return
+        if rule[-2:]==['-j','ACCEPT'] and mdns_before_accept(policy[i:]):return
         if 'DROP' in rule or 'REJECT' in rule:
-            addr=ip.IPv6Interface(address)
-            scope=(dev,addr.network,addr.ip,addr.ip,port)
             if all(dns_deny_effect(rule,proto,scope) for proto in PROTOS):continue
         require('-j' in rule and rule[rule.index('-j')+1:][:1] in (['LOG'],['NFLOG']),
                 'Unsupported IPv6 policy')
@@ -1756,7 +1807,8 @@ def listener_guards(drops,entries,apply,*,rollback=False,ipv6=False):
 def ipv6_filter(listing):
     # Do not tokenize or retain unrelated forwarding and VPN chains.
     prefixes=('-A INPUT ','-A UBIOS_INPUT_JUMP ','-A '+HOOK+' ',
-              '-A UBIOS_LAN_LOCAL_USER ','-A UBIOS_CUSTOM')
+              '-A UBIOS_LAN_LOCAL_USER ','-A UBIOS_CUSTOM',
+              '-A TOR ','-A TORLOGNDROP ','-A ts-input ')
     return [tokens(line) for line in listing.splitlines() if line.startswith(prefixes)]
 
 
