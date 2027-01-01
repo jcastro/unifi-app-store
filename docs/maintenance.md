@@ -55,9 +55,13 @@ If the supervisor can no longer verify a selected LAN, all selected IPv4 network
 
 If setup reports a DNS deny policy, check the indicated interface, protocol and rule in the gateway firewall. Both port 53 and the configured AdGuard port matter. Leave Device Guard enabled. A restored selection means the previous networks are still in use.
 
+On an Internal LAN, a rule for another network may combine a destination port group with a gateway address group. When the source networks are verifiably disjoint, the DNS redirect excludes the live source group. A native DNS permit is still required. Keep isolation policies enabled.
+
 The gateway menu shows the network, interface, firewall zone and DHCP name when available. Networks named **Device Guard** start unchecked during setup. A name never grants access. The editor keeps your selections and hides unused networks that UniFi no longer lists.
 
 Keep the selection unchanged to [check DHCP](installation.md#check-dns-before-changing-dhcp) without applying changes. Manage [Tailscale DNS](tailscale.md#dns) separately.
+
+The IPv6 check also inspects TOR and Tailscale input rules before the UniFi zone. Supported TOR blocks and exceptions match IP addresses. Tailscale permits must miss both DNS ports on the selected LAN. The built-in mDNS permit requires a subsequent unconditional permit with only logging in between.
 
 ### IPv6 DNS on multi-WAN gateways
 
