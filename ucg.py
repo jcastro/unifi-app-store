@@ -28,7 +28,7 @@ from profile_import import load_profile, merge, enabled_ids
 ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / ".cache"
 GATEWAY = ROOT / "gateway"
-VERSION = "1.8.22"
+VERSION = "1.8.23"
 generated_password = None
 HELPER_SHA = PLATFORMS["arm64"].helper_digest
 FILTERS = [
@@ -660,6 +660,10 @@ def execute(ssh, action, args=(), data=None, *, status_view=None, capture_errors
         if len(revisions)!=1 or not re.fullmatch('[a-f0-9]{64}',revisions[0]):
             raise ValueError('Could not confirm the active DNS settings. Reopen AdGuard Home.')
         return revisions[0]
+    if action=='wg-dns-set':
+        # The menu maps known failures to actions. Never replay a failed write.
+        sp.run(transport(ssh,cmd),check=True,stderr=sp.PIPE)
+        return
     if action=='ts-enroll':
         return run_enrollment(ssh,cmd,data)
     if action=='updates-check' and args:

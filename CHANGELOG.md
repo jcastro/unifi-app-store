@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.8.23](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.23) · 2027-01-01
+
+**DNS recovery and safer routing changes**
+
+- AdGuard Home stops redirecting DNS for a WireGuard server that goes down but keeps its IP address. Filtering resumes when the same server returns. Repairing a TCP rule leaves working UDP sessions alone.
+- WireGuard setup keeps errors on screen and tells you when to retry or review a changed server. Rolling back the store preserves later changes to the DNS client list.
+- A damaged DNS recovery record no longer blocks unrelated apps at startup. The store still reports the DNS problem for repair.
+- Tailscale and Headscale recheck the active account and routing settings before applying changes. The optional ping helper now works without `socat` and finds `ping` under `/bin` on older gateways.
+- Local app services find `sleep` on systems with separate `/bin` and `/usr/bin` directories.
+- StopLiga 0.1.12 tries alternative controller addresses when one times out and checks for policy edits before writing to an external controller.
+
+Updating from 1.8.22 refreshes the AdGuard DNS supervisor and restarts StopLiga where installed. Tailscale may restart on gateways with saved routed networks. If you need the new ping helper on a running node, it takes effect the next time Tailscale starts.
+
 ## [1.8.22](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.22) · 2027-01-01
 
 **AdGuard Home for UniFi WireGuard clients**

@@ -511,7 +511,7 @@ recover_local(){ echo local; }
         return self.check_script(r'''
 mkdir -p "$C"
 touch "$D/lan.json" "$D/wg-dns.json"
-ln -s /usr/bin/true "$C/AdGuardHome"
+ln -s "$(type -P true)" "$C/AdGuardHome"
 verify_files(){ :; }
 check_units(){ :; }
 verify_release(){ :; }
@@ -525,13 +525,13 @@ check_local_dns(){ echo local-check; }
 multi_dns(){
     echo "$*" >&2
     case "$1" in
-        wg-dns-plan|wg-dns-transition) echo plan ;;
+        wg-dns-plan|wg-dns-transition) if [[ ${paused:-no} != yes ]]; then echo plan; fi ;;
         wg-dns-added) echo server ;;
         wg-dns-guard) [[ ${guards:-ok} == ok ]] ;;
         wg-dns-clear) [[ ${cleanup:-ok} == ok ]] ;;
         wg-dns-settings)
             case "$2" in
-                check) [[ ${acl:-ok} == ok ]] ;;
+                check|verify) [[ ${acl:-ok} == ok ]] ;;
                 stage) touch "$D/wg-dns-pending" ;;
                 commit|recover|rollback) rm "$D/wg-dns-pending" ;;
                 *) exit 85 ;;
@@ -555,6 +555,19 @@ multi_dns(){
         self.assertNotIn('wg-dns-clear',log)
         self.assertNotIn('wg-dns-settings stage',log)
 
+    def test_wireguard_paused_without_lan_retries_stale_rule_cleanup(self):
+        setup='rm "$D/lan.json"; paused=yes; '
+        for outcome in ('ok','failed'):
+            with self.subTest(outcome=outcome):
+                log=self.wg_steps(setup+'cleanup='+outcome+'; wg_dns_startup')
+                self.assertIn('wg-dns-clear',log)
+                self.assertLess(log.index('wg-dns-settings verify'),log.index('wg-dns-clear'))
+                self.assertNotIn('wg-dns-guard',log)
+                self.assertNotIn('wg-dns-settings stage',log)
+                self.assertEqual('Retry WireGuard DNS cleanup' in log,outcome=='failed')
+        log=self.wg_steps(setup+'acl=custom; wg_dns_startup',False)
+        self.assertNotIn('wg-dns-clear',log)
+
     def test_wireguard_transaction_checks_dns_before_commit(self):
         log=self.wg_steps('wg_dns_manage wg-dns-set revision server; test ! -e "$D/wg-dns-pending"')
         self.assertIn('wg-dns-verify server',log)
@@ -563,8 +576,14 @@ multi_dns(){
         self.assertLess(log.index('wg-dns-clear'),log.index('wg-dns-settings stage'))
         self.assertLess(log.index('wg-dns-verify'),log.index('wg-dns-settings commit'))
 
+    def test_wireguard_refuses_linked_change_marker_before_stopping_dns(self):
+        log=self.wg_steps('ln -s unrelated "$D/ipv6-changed"; wg_dns_manage wg-dns-set revision server',False)
+        self.assertIn('Invalid DNS change marker',log)
+        self.assertNotIn('stop ucgf-',log)
+        self.assertNotIn('wg-dns-settings stage',log)
+
     def test_wireguard_transaction_restores_after_a_failed_config_check(self):
-        log=self.wg_steps('ln -sf /usr/bin/false "$C/AdGuardHome"; wg_dns_manage wg-dns-set revision server',False)
+        log=self.wg_steps('ln -sf "$(type -P false)" "$C/AdGuardHome"; wg_dns_manage wg-dns-set revision server',False)
         self.assertIn('wg-dns-settings recover',log)
         self.assertIn('Previous WireGuard DNS selection restored',log)
         self.assertNotIn('wg-dns-settings commit',log)
@@ -678,6 +697,63 @@ zerotier_recover(){ echo tried-vpn; false; echo unsafe; }
                 self.assertEqual('tried-dns' in output,mode=='regular')
                 self.assertEqual('tried-vpn' in output,mode!='absent')
                 if expected:self.assertIn('Check recovery · '+expected,output)
+
+    def test_interrupted_dns_change_does_not_block_independent_boot_jobs(self):
+        source=(ucg.GATEWAY/'manage').read_text()
+        start=source.index('        verify_files on-boot\n')
+        # check_script already sourced on-boot before replacing service commands.
+        entry=source[start:source.index(' ;;\n    check-lan)',start)].replace('source "$C/on-boot"',':')
+        setup=r'''
+APPS=both
+EXTRAS=(stopliga)
+mkdir "$D/beta-technitium" "$D/beta-zerotier"
+touch "$D/wg-dns-pending" "$D/lan.json" "$D/panel.conf" "$D/autoupdate" "$D/manager-auto"
+verify_files(){ :; }
+install_menu_link(){ :; }
+systemctl(){
+    case "$1" in
+        show) echo loaded ;;
+        stop) echo "stop $2" ;;
+        *) exit 92 ;;
+    esac
+}
+multi_dns(){
+    case "$*" in
+        clear) echo detach ;;
+        'wg-dns-settings recover')
+            echo rollback
+            [[ $MODE == restorable ]] || return 1
+            rm "$D/wg-dns-pending" ;;
+        *) exit 93 ;;
+    esac
+}
+recover_tailscale(){ echo vpn; [[ $MODE != both ]]; }
+recover_adguard(){ echo resolver; }
+recover_filter(){ echo filter; }
+recover_dashboard(){ echo dashboard; }
+technitium_recover(){ echo beta-dns; }
+zerotier_recover(){ echo beta-vpn; }
+trap 'if [[ -f $REC_STATUS ]]; then cat "$REC_STATUS"; fi' EXIT
+'''
+        for mode in ('damaged','both','pending','restorable'):
+            with self.subTest(mode=mode):
+                ok=mode=='restorable'
+                config='MODE='+mode+'\n'
+                if mode=='pending':config+='mkdir "$D/pending"; echo rel.old > "$D/pending/previous"\n'
+                output=self.check_script(setup+config+entry+'\n',ok)
+                lines=output.splitlines()
+                for step in ('timer','vpn','local','updates','beta-vpn','offline'):
+                    self.assertEqual(step in lines,mode!='pending')
+                for step in ('resolver','filter','dashboard','beta-dns'):
+                    self.assertEqual(step in lines,ok)
+                actions=[i for i in lines if i.startswith('stop ') or i in ('detach','rollback')]
+                self.assertEqual(actions,['stop ucgf-dns.service','detach','stop ucgf-adguard.service','rollback'])
+                if ok:
+                    self.assertLess(lines.index('rollback'),lines.index('resolver'))
+                    self.assertIn('· Offline recovery · services checked',lines)
+                else:
+                    self.assertIn('· Check recovery · DNS'+(' Tailscale' if mode=='both' else ''),lines)
+                    self.assertNotIn('services checked',output)
 
     def test_healthy_recovery_groups_only_adaptive_filter_work(self):
         setup=r"""

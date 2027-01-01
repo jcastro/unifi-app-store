@@ -314,6 +314,7 @@ BROKEN=''
 
     def run_manager(self,body,expect_ok=True,*,real_check=False):
         source=ucg.manager_source().decode().split('\ncase "${1:-}" in\n    trial|exercise|',1)[0]
+        source=source.replace('/run/ucgf-wg-dns.lock','"$D/wg.lock"')
         # Load the same complete helper set used by the installed manager.
         source+='\nsource "$BOOT"\n'
         setup=r'''
@@ -556,8 +557,8 @@ restore_previous
 ''')
                 self.assertFalse(any(e.startswith('probe ') or 'ucgf-adguard' in e for e in events))
 
-    def test_ipv4_only_rollback_refuses_active_or_deferred_scopes_before_changes(self):
-        for name in ('lan6.json','ipv6-deferred'):
+    def test_rollback_refuses_unsupported_dns_selections_before_changes(self):
+        for name in ('lan6.json','ipv6-deferred','wg-dns.json'):
             with self.subTest(name=name):
                 events=self.run_manager('PLAN=@none\n'+r'''
 deploy update
@@ -605,6 +606,44 @@ else
     [[ $(cat "$D/agh/AdGuardHome.yaml") == original && ! monitored -ef "$D/agh/AdGuardHome.yaml" ]]
 fi
 ''')
+
+    def test_rollback_cannot_restore_wireguard_clients_after_removal_or_startup_pause(self):
+        for action in ('remove','pause'):
+            with self.subTest(action=action):
+                events=self.run_manager(self.profile_fixture+'ACTION='+action+'\n'+r'''
+PLAN=adguard
+echo '    wg-dns-info|wg-dns-set)' >> "$C/manage"
+echo selected >"$D/wg-dns.json"
+echo vpn-allowed >"$D/agh/AdGuardHome.yaml"
+deploy update
+[[ $(cat "$D/before.yaml") == vpn-allowed ]]
+boot_base(){ :; }
+verify_files(){ :; }
+check_units(){ :; }
+check_local_dns(){ :; }
+flock(){ :; }
+multi_dns(){
+    case "$1 ${2:-}" in
+        'wg-dns-plan revision') echo '[]' ;;
+        'wg-dns-added []'|'wg-dns-clear '|'save-config '|'clear ') : ;;
+        'wg-dns-guard ') return 1 ;;
+        'wg-dns-transition pause') echo paused ;;
+        'wg-dns-settings check'|'wg-dns-settings commit') : ;;
+        'wg-dns-settings stage')
+            echo lan-only >"$D/agh/AdGuardHome.yaml"
+            if [[ $3 == paused ]]; then echo paused >"$D/wg-dns.json"
+            else rm "$D/wg-dns.json"; fi ;;
+        *) echo "Unexpected command: $*" >&2; exit 92 ;;
+    esac
+}
+if [[ $ACTION == remove ]]; then wg_dns_manage wg-dns-set revision
+else wg_dns_startup; fi
+[[ $(cat "$D/agh/AdGuardHome.yaml") == lan-only ]]
+restore_previous
+[[ $(readlink "$C") == rel.old ]]
+cat "$D/agh/AdGuardHome.yaml" >>events
+''')
+                self.assertEqual(events[-1],'lan-only')
 
     def test_paused_lan_filter_stays_paused_during_a_watcher_update(self):
         events=self.run_manager(r'''

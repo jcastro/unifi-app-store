@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess as sp
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch, call
@@ -150,7 +151,10 @@ class WireGuardMenu(unittest.TestCase):
     def test_malformed_snapshot_fails_without_exposing_raw_data(self):
         for raw in [b'private',b'a'*32769,status(server(),revision='X'*64),status(server(),enabled=1),
                     status(server(),server()),status(server(id='bad')),status(server(dev='eth0')),
-                    status(server(addr='not-an-ip')),status(server(addr='192.0.2.1/24')),
+                    status(server(dev='wgclt1')),status(server(dev='wgsts1001')),status(server(dev='wg0')),
+                    status(server(addr='not-an-ip')),status(server(addr='192.0.2.1/24')),status(server(addr='10.1.1.1/8')),
+                    status(server(addr='10.4.0.0/16')),status(server(addr='10.4.0.255/24')),status(server(addr=None)),
+                    status(*[server(i,selected=True) for i in range(1,10)]),
                     status(server(reason='private\x1b[2J')),status(server(active=True)),status(server(available=1)),
                     status(server(selected=True,active=True),enabled=False),status(*[server(i) for i in range(1,66)])]:
             with self.subTest(raw=raw[:90]),patch.object(w,'actions') as buttons:
@@ -192,6 +196,30 @@ class WireGuardMenu(unittest.TestCase):
         self.assertIn('store is busy',self.text())
         self.assertIn('Could not verify WireGuard DNS',self.text())
         self.write.assert_not_called()
+
+    def test_install_failure_stays_visible_until_continue(self):
+        for response in [sp.TimeoutExpired(INFO,30),b'invalid',status(server(dev='wgclt1'))]:
+            self.read.side_effect=[response]
+            with patch.object(w,'actions') as buttons:
+                w.wireguard_menu([],installing=True)
+                buttons.assert_called_once_with('Continue',None)
+        self.write.assert_not_called()
+        self.assertEqual(self.text().count('Could not verify WireGuard DNS'),3)
+
+    def test_server_limit_still_allows_removing_an_offline_selection(self):
+        chosen=[server(i,selected=True,available=False) for i in range(1,9)]
+        extra=server(9)
+        self.read.side_effect=[status(*chosen,extra),status(*chosen,extra),status(*chosen,extra),status(*chosen[1:],extra)]
+        with patch.object(w,'actions') as buttons,patch.object(w,'choice',side_effect=[9,1]):
+            w.wireguard_menu([],installing=True)
+            w.wireguard_menu([])
+            buttons.assert_not_called()
+            self.write.assert_not_called()
+            self.assertIn('eight',self.text())
+            buttons.return_value=True
+            w.wireguard_menu([])
+        self.write.assert_called_once_with([],'wg-dns-set',(TOKEN,*(r['id'] for r in chosen[1:])))
+        self.assertIn('DNS filtering removed',self.text())
 
     def test_small_terminal_defaults_to_cancel(self):
         self.read.return_value=status(server())
@@ -246,3 +274,25 @@ class WireGuardMenu(unittest.TestCase):
                 self.assertEqual([c.args[1] for c in self.write.call_args_list],['doctor','lan-preview','lan-on','wg-dns-set'])
                 self.assertEqual(self.write.call_args,call([],'wg-dns-set',(TOKEN,server()['id'])))
                 self.assertLess(self.text().rindex('WireGuard DNS active.'),self.text().rindex('Dashboard ready'))
+
+
+class WireGuardManagerOutput(unittest.TestCase):
+    def test_manager_write_captures_errors_once_without_echoing_details(self):
+        # Use the real process runner. A mocked execute() masks lost stderr.
+        for reason,expected in (
+                ('ERROR: Another operation is in progress','store is busy'),
+                ('ERROR: Another WireGuard DNS change is in progress','store is busy'),
+                ('DNS · WireGuard servers changed. Reopen WireGuard DNS.','servers changed'),
+                ('ERROR: Interrupted DNS change. Run Repair first.','Run Repair'),
+                ('private detail','Could not verify WireGuard DNS')):
+            with self.subTest(reason=reason),w.navigation(),redirect_stdout(io.StringIO()) as out, \
+                    patch.object(w,'wireguard_info',return_value=(TOKEN,[server()],True)) as read, \
+                    patch.object(w,'actions',return_value=True), \
+                    patch.object(ucg,'transport',return_value=[sys.executable,'-IBS','-c',
+                        'import sys; sys.exit(sys.argv[1])',reason]) as command:
+                w.wireguard_menu([])
+                command.assert_called_once_with([],[ucg.REMOTE,'wg-dns-set',TOKEN,server()['id']])
+                read.assert_called_once()
+                self.assertIn(expected,out.getvalue())
+                self.assertNotIn('private detail',out.getvalue())
+                self.assertNotIn('WireGuard DNS active.',out.getvalue())

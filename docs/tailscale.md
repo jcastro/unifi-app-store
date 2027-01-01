@@ -68,7 +68,7 @@ The watcher runs only with a routed selection. It checks routing changes and per
 
 On gateways that deny unprivileged ping, a private socket can start a short-lived echo helper. Only the helper gets the raw socket capability. It checks numeric unicast addresses, runs up to four pings at once and accepts up to eight per second. It exits after five idle seconds. No network listener, firewall change or system-wide ping setting is needed.
 
-This requires systemd socket activation, `ping` and `socat`. If unavailable, routed ping may fail even when ordinary connections work. Check a service on the destination as well.
+The helper needs systemd socket activation and the gateway's `ping` command. It uses Python to reach the private socket if `socat` is missing. If ping fails, also try a service on the destination. Ordinary connections can still work.
 
 ## DNS
 

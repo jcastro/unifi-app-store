@@ -7,9 +7,32 @@ umask 077
 # unrecognized ping arguments into the manager's command parser.
 if [[ ${0##*/} == ping ]]; then
     [[ $# == 5 && $1 == -c && $2 == 1 && $3 == -W && $4 == 3 && $5 =~ ^[0-9a-fA-F.:]{1,39}$ ]] || exit 2
-    reply=$(printf '%s\n' "$5" | /usr/bin/socat -t 4 -T 4 - UNIX-CONNECT:/run/ucg-fiber/echo.sock) || exit 1
-    [[ $reply == 1 ]] || exit 1
-    exit 0
+    [[ -S /run/ucg-fiber/echo.sock && ! -L /run/ucg-fiber/echo.sock ]] || exit 1
+    if [[ ! -e /run/ucg-fiber/echo-bin/python-client && -x /usr/bin/socat ]]; then
+        printf '%s\n' "$5" | /usr/bin/socat -t 4 -T 4 - UNIX-CONNECT:/run/ucg-fiber/echo.sock | {
+            # Only one byte followed by EOF. Reject even trailing newlines or NULs.
+            if IFS= read -r -n 2 -d '' reply; then exit 1; fi
+            [[ $reply == 1 ]]
+        } || exit 1
+        exit 0
+    fi
+    # Older gateways have Python but no socat. Keep one deadline across
+    # connection, request and readback, including a fragmented response.
+    exec /usr/bin/python3 -IBS -c '
+import socket,sys,time
+deadline=time.monotonic()+4
+def bounded(operation,*args):
+    remaining=deadline-time.monotonic()
+    if remaining<=0:sys.exit(1)
+    client.settimeout(remaining)
+    return operation(*args)
+try:
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+        bounded(client.connect,"/run/ucg-fiber/echo.sock")
+        bounded(client.sendall,(sys.argv[1]+"\n").encode("ascii"))
+        if bounded(client.recv,2)==b"1" and not bounded(client.recv,1):sys.exit(0)
+except OSError:pass
+sys.exit(1)' "$5"
 fi
 # Direct calls from UniFi Debug can inherit an ignored SIGCHLD even after
 # Bash's "trap -". Reset it before launching any child that checks the network.
@@ -911,6 +934,13 @@ dns_incomplete() {
        -e $D/ipv6-pending || -L $D/ipv6-pending || -e $D/dns-previous || -L $D/dns-previous ||
        -e $D/dns-accepted || -L $D/dns-accepted ]]
 }
+mark_dns_profile_changed() {
+    # Older managers know this marker by its IPv6 name. A later WireGuard
+    # edit also owns the live allowlist and must survive a manual rollback.
+    [[ ! -L $D/ipv6-changed && ( ! -e $D/ipv6-changed || -f $D/ipv6-changed ) ]] ||
+        die 'Invalid DNS change marker'
+    touch "$D/ipv6-changed"
+}
 dns_stop_for_recovery() {
     local state
     if [[ $2 == boot ]]; then
@@ -922,6 +952,7 @@ dns_stop_for_recovery() {
 dns_recover_change() {
     local restart=${1:-no}
     dns_incomplete || return 0
+    if [[ $restart == boot ]]; then read_ports "$D/ports.conf"; fi
     verify_files lan.py
     [[ ! -L $D/dns-previous && ! -L $D/dns-accepted && ! -L $D/lan.json ]] ||
         die 'Invalid DNS change record'
@@ -959,6 +990,24 @@ dns_recover_change() {
         if [[ -f $D/lan.json ]]; then systemctl start "$LAN"; wait_rules >/dev/null; fi
     fi
     log 'Previous DNS networks restored'
+}
+recover_interrupted_dns() {
+    # The verified boot helpers isolate a failed journal from unrelated
+    # services. Never restart a resolver or switch releases on this path.
+    local key
+    local -a failed=()
+    [[ ! -e $D/site-dns && ! -e $D/tsdns.json ]] || die 'Manual review required for custom DNS'
+    recover_one DNS dns_recover_change boot
+    if (( ${#failed[@]} == 0 )); then return 0; fi
+    if [[ -e $D/pending || -L $D/pending ]]; then recovery_report; return 1; fi
+    recover_one 'startup timer' recover_timer
+    if has_ts; then recover_one Tailscale recover_tailscale; fi
+    for key in "${EXTRAS[@]}"; do recover_one "$key" recover_local "$key"; done
+    if updates_needed; then recover_one updates recover_updates; fi
+    if [[ -d $D/beta-zerotier ]]; then recover_one zerotier zerotier_recover; fi
+    recovery_report
+    connectivity
+    return 1
 }
 ipv6_abort() {
     local mode=$1
@@ -1029,6 +1078,7 @@ wg_dns_manage() {
     # the source list and its exact previous bytes across any interruption.
     exec 7>/run/ucgf-wg-dns.lock
     flock -n 7 || die 'Another WireGuard DNS change is in progress'
+    mark_dns_profile_changed
     trap 'wg_dns_abort' EXIT
     trap 'exit 1' INT TERM HUP
     if [[ -f $D/lan.json ]]; then systemctl stop "$LAN"; clear_rules; fi
@@ -1065,12 +1115,17 @@ wg_dns_startup() {
         local plan
         plan=$(multi_dns wg-dns-transition pause)
         if [[ -z $plan ]]; then
-            # A paused record must still agree with the managed allowlist.
-            if [[ -e $D/wg-dns.json ]]; then multi_dns wg-dns-settings verify; fi
+            # With no selected LAN the guard check above never ran. Retry
+            # stale redirects only after verifying the paused allowlist.
+            if [[ -e $D/wg-dns.json ]]; then
+                multi_dns wg-dns-settings verify
+                multi_dns wg-dns-clear || log 'Retry WireGuard DNS cleanup on the next start.'
+            fi
             return 0
         fi
         [[ ! -e $D/wg-dns-pending && ! -e $D/pending ]] || die 'Check WireGuard DNS protection'
         multi_dns wg-dns-settings check "$plan"
+        mark_dns_profile_changed
         # During startup AdGuard is stopped. Keep the saved identities for
         # retry, but a missing conntrack tool must not strand the local DNS.
         multi_dns wg-dns-clear || log 'Retry WireGuard DNS cleanup on the next start.'
@@ -1177,7 +1232,7 @@ ipv6_sync() {
     # after a power loss, but allow this transaction to start the candidate.
     exec 7>/run/ucgf-ipv6.lock
     flock -n 7 || die 'Another DNS change is in progress'
-    touch "$D/ipv6-changed"
+    mark_dns_profile_changed
     DNS_RESTART=yes
     systemctl stop "$LAN"
     clear_rules
@@ -1223,7 +1278,7 @@ ipv6_manage() {
     fi
 }
 ipv6_strip() {
-    touch "$D/ipv6-changed"
+    mark_dns_profile_changed
     multi_dns ipv6-settings stage '[]'
     if ! "$C/AdGuardHome" --check-config -c "$D/agh/AdGuardHome.yaml" -w "$D/agh" >/dev/null 2>&1; then
         multi_dns ipv6-settings rollback
@@ -3248,8 +3303,8 @@ case "${1:-}" in
         flock -n 9 || exit 0
         boot_base
         verify_files on-boot
-        if has_ag && dns_incomplete; then read_ports "$D/ports.conf"; dns_recover_change boot; fi
         source "$C/on-boot"
+        if has_ag && dns_incomplete; then recover_interrupted_dns; fi
         if [[ ! -e $D/pending && ! -L $D/pending ]]; then install_menu_link; fi
         # Reuse the recovery timer and update lock. Each app checks its own files.
         recover ;;

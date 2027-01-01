@@ -24,7 +24,7 @@ def exercise(data):
     start=template.index('# adaptive-adguard-memory-v1')
     end=template.index('NoNewPrivileges=')
     (data/'adguard.service').write_text('# ucg-fiber-tools v1\n[Service]\n'+template[start:end]+
-        'ExecStart=/usr/bin/sleep 120\nDynamicUser=yes\nPrivateNetwork=yes\nNoNewPrivileges=yes\n')
+        'ExecStart=/bin/sleep 120\nDynamicUser=yes\nPrivateNetwork=yes\nNoNewPrivileges=yes\n')
     folder=data/'agh/data/filters'
     folder.mkdir(parents=True)
     settings=data/'agh/AdGuardHome.yaml'

@@ -69,7 +69,7 @@ Use AdGuard Home on a phone or laptop connected to the built-in UniFi WireGuard 
 
 The store filters IPv4 UDP and TCP requests to that server on port 53. It keeps each client’s tunnel address and does not change VPN profiles, routes or dashboard permissions. Existing UniFi policy still applies. The option requires an active UniFi WireGuard server with a separate private subnet, native DNS and a supported VPN-to-gateway policy. Outbound VPNs and site-to-site links are excluded.
 
-Choose **Disable** to remove a server. Pausing local DNS also pauses VPN filtering. If you replace a server or change its address or key, remove the old selection and enable the new one.
+Select up to eight servers. Choose **Disable** to remove one, even if it is offline. Pausing local DNS also pauses VPN filtering. If a server goes down, filtering waits for the same server to return. If you replace a server or change its address or key, remove the old selection and enable the new one.
 
 ## Change dashboard access
 

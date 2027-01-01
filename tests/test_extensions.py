@@ -234,7 +234,7 @@ class ServiceContract(unittest.TestCase):
                     for guard in ('PrivateNetwork=yes','DynamicUser=yes','NoNewPrivileges=yes',
                                   'CapabilityBoundingSet=\n','ProtectSystem=strict','MemoryMax=64M',
                                   'SystemCallFilter=~@network-io','SystemCallErrorNumber=EPERM',
-                                  'CPUQuota=10%','/apps/summary.json','--check'):
+                                  'CPUQuota=10%','/apps/summary.json','--check','ExecStartPost=/bin/sleep 1'):
                         self.assertIn(guard,unit)
                     self.assertNotIn('@APP@',unit)
                     self.assertIn('  local/summary.py\n',read('SHA256SUMS'))

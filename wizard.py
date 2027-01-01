@@ -2210,8 +2210,12 @@ class AppMenuError(ValueError):
 
 def app_command_error(stderr, fallback):
     reason = (stderr or b'').decode(errors='replace').strip()
-    if reason == 'ERROR: Another operation is in progress':
+    if reason in ('ERROR: Another operation is in progress','ERROR: Another WireGuard DNS change is in progress'):
         return AppMenuError('The store is busy. Try again in a few seconds.')
+    if reason == 'DNS · WireGuard servers changed. Reopen WireGuard DNS.':
+        return AppMenuError('WireGuard servers changed. Reopen WireGuard DNS and review the selection.')
+    if reason == 'ERROR: Interrupted DNS change. Run Repair first.':
+        return AppMenuError('Interrupted DNS change. Run Repair first.')
     return AppMenuError(fallback)
 
 
@@ -3036,6 +3040,9 @@ def ipv6_menu(ssh):
         return note('Could not verify IPv6. Check Status and diagnostics before retrying.',tone='gold')
 
 
+WG_SELECTION_LIMIT=8
+
+
 def wireguard_info(ssh):
     """Validate the manager's read-only snapshot before presenting any changes."""
     raw=sp.check_output(ucg.transport(ssh,[ucg.REMOTE,'wg-dns-info']),stderr=sp.PIPE,timeout=30)
@@ -3048,27 +3055,31 @@ def wireguard_info(ssh):
     seen=set()
     for row in rows:
         key=row['id']
+        addr=ucg.lan(row['addr'])
         if (not re.fullmatch('[a-f0-9]{64}',key) or key in seen
-                or not re.fullmatch(r'wg[A-Za-z0-9_.-]{1,13}',row['dev'])
-                or str(ucg.lan(row['addr']))!=row['addr']
+                or not re.fullmatch(r'wgsrv[0-9]{1,10}',row['dev'])
+                or str(addr)!=row['addr'] or addr.network.prefixlen<16
                 or any(type(row[k]) is not bool for k in ('selected','available','active'))
                 or row['active'] and not (enabled and row['selected'] and row['available'])
                 or not isinstance(row['reason'],str) or len(row['reason'])>256 or not row['reason'].isprintable()):
             raise ValueError()
         seen.add(key)
+    if sum(r['selected'] for r in rows)>WG_SELECTION_LIMIT:raise ValueError()
     return token,rows,enabled
 
 
 def wireguard_menu(ssh,*,installing=False):
     """One explicit server at a time. Never infer consent from the LAN selection."""
-    applying=False
     try:
         if selector.frame and not installing:
             pair('  AdGuard Home','WireGuard DNS')
             print(ink('  Checking WireGuard servers…','muted'),flush=True)
         token,rows,enabled=wireguard_info(ssh)
         choices=rows
+        selected=[r['id'] for r in rows if r['selected']]
+        full=len(selected)>=WG_SELECTION_LIMIT
         if installing:
+            if full:return
             choices=[r for r in rows if r['available'] and not r['selected']]
             if not enabled or not choices:return
         next_page()
@@ -3079,7 +3090,7 @@ def wireguard_menu(ssh,*,installing=False):
         def state(r):
             if r['active']:return 'On'
             if r['selected']:return 'Waiting' if enabled else 'Paused'
-            return 'Off' if enabled and r['available'] else 'Unavailable'
+            return 'Off' if enabled and r['available'] and not full else 'Unavailable'
         if len(choices)>1:
             labels=[f"{r['dev']} · {state(r)} · {r['addr']}" for r in choices]
             i=choice('WireGuard DNS · Optional' if installing else 'WireGuard DNS',
@@ -3091,9 +3102,10 @@ def wireguard_menu(ssh,*,installing=False):
         else:row=choices[0]
         addr=ucg.lan(row['addr'])
         adding=not row['selected']
-        if adding and not (enabled and row['available']):
+        if adding and (full or not (enabled and row['available'])):
             next_page()
             heading('WireGuard DNS',row['dev'])
+            if full:return note('All eight slots are in use. Disable DNS for another VPN server first.',tone='gold')
             if not enabled:return note('Enable DNS for configured networks first.',tone='gold')
             return note(row['reason'] or 'Check the VPN server and DNS policy in UniFi.',tone='gold')
         def review(page):
@@ -3123,10 +3135,8 @@ def wireguard_menu(ssh,*,installing=False):
             return
         # Keep even disconnected servers. Changing a single ID must not drop
         # another saved selection when its tunnel is absent from the kernel.
-        selected=[r['id'] for r in rows if r['selected']]
         if adding:selected.append(row['id'])
         else:selected.remove(row['id'])
-        applying=True
         next_page()
         heading('AdGuard Home','WireGuard DNS')
         print(ink('  Applying changes…','muted'),flush=True)
@@ -3158,7 +3168,7 @@ def wireguard_menu(ssh,*,installing=False):
         message='Could not verify WireGuard DNS. Reopen AdGuard Home → WireGuard DNS.'
         if isinstance(exc,sp.CalledProcessError):message=str(app_command_error(exc.stderr,message))
         note(message,tone='gold')
-    if installing and applying:actions('Continue',None)
+    if installing:actions('Continue',None)
 
 
 def adguard_actions(facts,can_activate):

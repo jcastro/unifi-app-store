@@ -578,6 +578,23 @@ class IPv6Policy(unittest.TestCase):
             self.cli('verify')
             self.assertEqual(len(self.fw.targets),4)
 
+    def test_tcp_only_repair_preserves_udp_filtering_during_conntrack_timeout(self):
+        self.start_multiple()
+        lan.watch_ipv6(self.rows,PORT)
+        previous=lan.watch_ipv6(self.rows,PORT)
+        tcp=next(r for r in self.fw.targets if 'br5' in r and 'tcp' in r)
+        self.fw.rules['nat']['PREROUTING'].remove(tcp)
+        self.flow.reset_mock()
+        self.flow.side_effect=sp.TimeoutExpired('conntrack',4)
+        lan.watch_ipv6(self.rows,PORT,previous)
+        self.assertEqual(len(self.fw.targets),4)
+        self.flow.assert_not_called()
+        # A cold watcher must still release native flows for both networks.
+        self.flow.side_effect=self.fw.flow
+        self.fw.flows.clear()
+        lan.watch_ipv6(self.rows,PORT,cold=True)
+        self.assertEqual([f[-1] for f in self.fw.flows],['53','53'])
+
     def test_multiple_lans_partial_repair_and_global_firewall_errors(self):
         self.start_multiple()
         self.fw.links.pop()

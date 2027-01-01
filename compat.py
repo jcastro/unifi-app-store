@@ -14,7 +14,7 @@ NB_SHA256 = "7715a3e396af81231412bfe63dbbd5ce6d1121532b8a56d0302f8a811da5b065"
 VENDORS = frozenset(('adguard', 'tailscale', 'netbird'))
 AGH = "v1.0.3"
 # The updater reads this JSON line without importing downloaded code.
-BUNDLED_VERSIONS = {"movistar": "0.2.6", "stopliga": "0.1.11"}
+BUNDLED_VERSIONS = {"movistar": "0.2.6", "stopliga": "0.1.12"}
 # Passive setup files in the local menu. Only a selected app gets a live unit.
 APP_TEMPLATES = {
     'adguard': ('adguard.service', 'dns.service', 'panel.service', 'panel.socket', 'lan.py'),

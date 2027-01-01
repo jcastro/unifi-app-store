@@ -20,6 +20,8 @@ Start with two test peers and check native DNS before opting in. Enable one serv
 
 On an isolated network, check that a second server stays unchanged, that direct access to private AdGuard sockets stays blocked and that existing client restrictions remain effective. Verify native DNS during a pause, recovery with the same server identity and removal after a server disappears. Compare the original LAN choices and dashboard permissions.
 
+Take one tunnel down without removing its address. Confirm that only its redirects disappear and that they return when the same interface comes back up. Remove only the test TCP redirect and verify that the existing UDP flow still works during repair. Never run these fault tests on a production interface.
+
 ## Checking an upgrade
 
 Check the app list, update preference and running services before and after the upgrade. A menu-only update should keep unchanged services running. The local suite also checks interrupted downloads, damaged schedule files, large release notes, altered staged files and older menus.

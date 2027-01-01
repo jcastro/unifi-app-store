@@ -105,8 +105,8 @@ def prefix_key(net):
 def subnet_inventory(addresses):
     """Keep every local IP reserved, even when it isn't another subnet."""
     items=[(dev,ip.IPv4Interface(raw)) for dev,raw in addresses]
-    hosts={addr.ip for _,addr in items if addr.network.prefixlen==32}
-    if not hosts:return items,hosts
+    hosts={addr.ip for _,addr in items}
+    if not any(addr.network.prefixlen==32 for _,addr in items):return items,hosts
     from collections import Counter
     counts=Counter(a.ip for _,a in items)
     parents={}
@@ -629,16 +629,21 @@ def enroll(name,server,method,previous,monitor=False):
         key=headscale_key(data.removesuffix(b'\n') if monitor else data)
     require(not SWITCH.exists() and not SWITCH.is_symlink(),
             'A previous switch was interrupted. Restart the Tailscale service to recover.')
+    profile=None if previous=='new' else selected_profile()
     before=info()
     require(before['protected'],'Check external Tailscale settings before signing in.')
-    profile=None
     if previous=='new':
         require(before['state']=='NeedsLogin','Node already linked or not ready. Check status.')
     else:
         require(before['state']=='Running' and control_server(previous)==before.get('control_url')
                 and before['control_url']!=server,'Control server changed or unavailable. Check status first.')
-        profile=selected_profile()
     check_tls(server)
+    # The HTTPS probe can outlast an independent sign-in or profile switch.
+    # Check before creating a recovery marker or starting a new login.
+    if profile:
+        confirm_routes(dict(profile=profile,server=before['control_url']),before)
+    else:
+        require(matches(info(deadline=time.monotonic()+3),before),'Node settings changed. Check status first.')
     def cancel(*_):
         raise KeyboardInterrupt
     if profile:
@@ -674,11 +679,11 @@ def change(action,*args):
     if action=='ts-check':
         print(json.dumps(check()))
         return
-    # Pin the account before reading its preferences. An external switch can
-    # otherwise make a withdrawal look like a change with no saved routes.
+    # Pin reviewed accounts and saved routes before reading preferences.
+    # Direct LAN and exit node changes also replace the whole routing list.
     paths=via_paths(json.loads(args[5])) if action=='ts-options' and len(args)==6 else {}
-    recorded=load_routes() if action in ('routes','ts-options') else None
-    profile=selected_profile() if recorded or paths else None
+    recorded=load_routes() if action in ('routes','ts-options','ts-resume') else None
+    profile=selected_profile() if recorded or (action=='ts-options' and len(args)>=5) else None
     old=info()
     if action=='ts-info':
         print(json.dumps(saved_info(old)))
@@ -690,31 +695,39 @@ def change(action,*args):
         print('Tailscale paused. Your account is still linked.')
         return
     require(old['protected'],'Check external Tailscale settings before changing this node.')
+    # A CLI request without an explicit server can still be bound before
+    # checking LANs. Older clients may omit ControlURL altogether.
+    if not profile and old.get('control_url'):profile=selected_profile()
+    if profile and not old.get('control_url'):
+        raise RouteContextChanged('Cannot confirm the active control server. Review Tailscale sharing.')
+    context=dict(profile=profile,server=old['control_url']) if profile else None
+    prior=recorded if recorded and matches(recorded,context) else None
     if action=='ts-resume':
         require(old['state']=='Stopped','The node is not paused.')
-        plan=load_routes()
-        if owned_routes(plan,old):
+        if prior:
             ensure_watch()
-            old=refresh_routes(old,plan)
-        else:plan=None
-        connected(checked_networks([n for n in old['subnets'] if not plan or n not in plan['paths']]))
-        confirm_routes(plan,old)
+            old=refresh_routes(old,prior)
+        connected(checked_networks([n for n in old['subnets'] if not prior or n not in prior['paths']]))
+        confirm_routes(context,old)
+        # A resume can change backend state, but it should not change sharing.
+        preferences={k:v for k,v in old.items() if k!='state'}
         try:
             # A bare up resumes the saved node without resetting user preferences.
             ts('up', timeout=40)
             # 'up' resets AutoUpdate.Apply to the account default on some clients.
-            confirm_routes(plan)
+            confirm_routes(context,preferences)
             ts('set','--auto-update=false')
             wait(dict(old,state='Running'))
         except RouteContextChanged:raise
         except (ValueError,OSError,sp.SubprocessError) as err:
-            confirm_routes(plan)
+            confirm_routes(context,preferences)
             try:
                 ts('down')
                 wait({'state':'Stopped'})
             except (ValueError,OSError,sp.SubprocessError):
                 raise ValueError('Resume incomplete. Check the node and its advertised routes.') from err
             raise ValueError('Cannot verify the connection. The node remains paused.') from err
+        confirm_routes(context,dict(old,state='Running'))
         print('Node connected with its previous preferences.')
         return
     require(action in ('routes','ts-options') and old['state']=='Running','Link or resume the node first.')
@@ -731,10 +744,6 @@ def change(action,*args):
         name=name or old['hostname']
     require(exit_flag in ('true','false') and inbound_flag in ('true','false'),'Invalid Tailscale option.')
     nets=checked_networks(routes.split(',') if routes else [])
-    if profile and not old.get('control_url'):
-        raise RouteContextChanged('Cannot confirm the active control server. Review Tailscale sharing.')
-    context=dict(profile=profile,server=old['control_url']) if profile else None
-    prior=recorded if recorded and matches(recorded,context) else None
     selected=list(map(str,nets))
     require(set(paths)<=set(selected),'Select the routed network before sharing it.')
     plan=None
@@ -812,6 +821,20 @@ def change(action,*args):
 # disallow unprivileged ping sockets. Keep the node's empty capability set.
 ECHO_DIR=Path('/run/ucg-fiber')
 ECHO_UNIT='ucgf-ts-echo'
+ECHO_PING=('/usr/bin/ping','/bin/ping')
+ECHO_SYSTEMCTL=('/usr/bin/systemctl','/bin/systemctl')
+
+def echo_tool(*paths):
+    """Use only fixed system paths. Never fall through an unsafe executable."""
+    import os
+    import stat
+    for path in paths:
+        try:meta=os.stat(path)
+        except FileNotFoundError:continue
+        require(stat.S_ISREG(meta.st_mode) and meta.st_uid==0 and not meta.st_mode&0o022
+                and os.access(path,os.X_OK),'Check system ping tools.')
+        return path
+    raise ValueError('Missing system ping tools.')
 
 def echo_unit():
     import os
@@ -821,7 +844,7 @@ def echo_unit():
 
 def stop_echo():
     if (ECHO_DIR/'echo.sock').is_socket():
-        run('/usr/bin/systemctl','stop',echo_unit()+'.socket',timeout=5)
+        run(echo_tool(*ECHO_SYSTEMCTL),'stop',echo_unit()+'.socket',timeout=5)
 
 def prepare_echo():
     import os
@@ -832,10 +855,11 @@ def prepare_echo():
             return
     except PermissionError:
         pass
-    for executable in ('/usr/bin/ping','/usr/bin/socat'):
-        meta=os.stat(executable)
-        require(stat.S_ISREG(meta.st_mode) and meta.st_uid==0 and not meta.st_mode&0o022
-                and os.access(executable,os.X_OK),'Check system ping tools.')
+    echo_tool(*ECHO_PING)
+    echo_tool(*ECHO_SYSTEMCTL)
+    launcher=echo_tool('/usr/bin/systemd-run')
+    python=echo_tool('/usr/bin/python3')
+    client=echo_tool('/usr/bin/socat',python)
     meta=ECHO_DIR.lstat()
     require(stat.S_ISDIR(meta.st_mode) and meta.st_uid==0 and not meta.st_mode&0o077,
             'Unexpected Tailscale runtime directory.')
@@ -850,9 +874,10 @@ def prepare_echo():
            'MemoryMax=32M','TasksMax=5','UMask=0077','TimeoutStopSec=1s','KillMode=control-group']
     sock=['ListenStream='+str(ECHO_DIR/'echo.sock'),'SocketMode=0600','Backlog=4',
           'RemoveOnStop=yes']
-    run('/usr/bin/systemd-run','--quiet','--collect','--unit='+name,
+    run(launcher,'--quiet','--collect','--unit='+name,
         *('--socket-property='+v for v in sock),*('--property='+v for v in props),
-        '/usr/bin/python3','-IBS',str(C/'ts_options.py'),'serve-echo',timeout=5)
+        python,'-IBS',str(C/'ts_options.py'),'serve-echo',timeout=5)
+    if client==python:(folder/'python-client').touch(mode=0o600,exist_ok=False)
     (folder/'ping').symlink_to(C/'manage')
 
 def echo_target(data):
@@ -877,6 +902,7 @@ def serve_echo():
 def echo_loop(listener,select):
     import collections
     import os
+    ping=echo_tool(*ECHO_PING)
     jobs={}
     recent=collections.deque(maxlen=8)
     idle=time.monotonic()+5
@@ -917,7 +943,7 @@ def echo_loop(listener,select):
                 if not block:break
                 data+=block
             target=echo_target(data)
-            proc=sp.Popen(['/usr/bin/ping','-n','-c','1','-W','3','-w','3',target],
+            proc=sp.Popen([ping,'-n','-c','1','-W','3','-w','3',target],
                           stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
             try:fd=os.pidfd_open(proc.pid)
             except (OSError,AttributeError):fd=None

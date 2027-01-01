@@ -1108,6 +1108,14 @@ def ipv6_route_warning(address,routes):
     return True
 
 
+def link_up(link):
+    # An administratively UP interface can retain its address without carrier.
+    # Older iproute2 builds may omit operational state. Tunnels often report UNKNOWN.
+    flags=link.get('flags')
+    return (isinstance(flags,list) and 'UP' in flags and 'NO-CARRIER' not in flags and link.get('carrier')!=0
+            and link.get('operstate') not in ('DOWN','LOWERLAYERDOWN','DORMANT','NOTPRESENT','TESTING'))
+
+
 def ipv6_address(dev,links,wan,*,networks=None):
     if dev in wan or not ipv6_bridge(dev):
         return '', 'unsupported'
@@ -1115,10 +1123,7 @@ def ipv6_address(dev,links,wan,*,networks=None):
     if len(matches)!=1:
         return '', 'missing'
     link=matches[0]
-    # An administratively UP bridge can keep its address after losing carrier.
-    # Older iproute2 builds may omit operational state or report UNKNOWN.
-    if ('UP' not in link['flags'] or 'NO-CARRIER' in link['flags'] or link.get('carrier')==0
-            or link.get('operstate') in ('DOWN','LOWERLAYERDOWN','DORMANT','NOTPRESENT','TESTING')):
+    if not link_up(link):
         return '', 'missing'
     candidates=[]
     for row in link['addr_info']:
@@ -1501,7 +1506,7 @@ def ipv6_guards(drops,entries,apply,*,rollback=False):
 def listener_guards(drops,entries,apply,*,rollback=False,ipv6=False):
     """Protect bound DNS sockets before the resolver opens. Never move a permit."""
     firewall,check,delete,listing=(ip6t,ipv6_exact,ipv6_delete,ipv6_filter) if ipv6 else (
-        ipt,wg_exact,wg_delete,wg_inputs)
+        ipt,wg_exact,wg_delete,wg_filter)
     family='IPv6' if ipv6 else 'WireGuard'
     expected={rule[2]:rule for rule in drops}
     seen=set()
@@ -1760,7 +1765,8 @@ def ipv6_apply(records,port,targets,existing,failed,cold,retired):
         retired.update(devices-retry)
 
     pending=[rule for rule in targets if rule[2] not in existing]
-    changed={rule[rule.index('-i')+1] for rule in pending}
+    # A missing TCP rule alone does not change any UDP client's resolver.
+    changed={rule[rule.index('-i')+1] for rule in pending if 'udp' in rule}
     for r in records:
         if r['dev'] in changed and r['dev'] not in failed:retire(r,port,check=True)
     detach(failed.keys()-retired)
@@ -3353,7 +3359,7 @@ def wg_sources(raw):
 def wg_device(r):
     return (WG_SERVER.fullmatch(r.get('ifname','')) and
             r.get('linkinfo',{}).get('info_kind')=='wireguard' and
-            {'UP','POINTOPOINT'}.issubset(r.get('flags',())))
+            link_up(r) and 'POINTOPOINT' in r['flags'])
 
 
 def wg_inventory():
@@ -3378,7 +3384,7 @@ def wg_inventory():
     primary=ip.IPv4Interface(_ag6_read(D/'address').decode().strip())
     owners=[r for r in links for a in addresses[r['ifname']] if a.ip==primary.ip]
     if (len(owners)!=1 or primary not in addresses[owners[0]['ifname']] or
-            owners[0]['ifname'] in defaults or 'UP' not in owners[0].get('flags',()) or
+            owners[0]['ifname'] in defaults or not link_up(owners[0]) or
             'POINTOPOINT' in owners[0].get('flags',()) or
             owners[0].get('linkinfo',{}).get('info_kind')=='wireguard'):return []
     found=[]
@@ -3399,14 +3405,13 @@ def wg_inventory():
     return sorted(found,key=lambda r:r['dev'])
 
 
-def wg_inputs(listing):
-    return [tokens(line) for line in listing.splitlines() if line.startswith('-A INPUT ')]
+def wg_filter(listing):
+    prefixes=('-A '+HOOK+' ','-A '+WG_ZONE+' ','-A INPUT ','-A UBIOS_INPUT_JUMP ')
+    return [tokens(line) for line in listing.splitlines() if line.startswith(prefixes)]
 
 
 def wg_firewall():
-    prefixes=('-A '+HOOK+' ','-A '+WG_ZONE+' ','-A INPUT ','-A UBIOS_INPUT_JUMP ')
-    filt=ipt('filter','-S')
-    entries=[tokens(line) for line in filt.splitlines() if line.startswith(prefixes)]
+    entries=wg_filter(ipt('filter','-S'))
     nat=ipt('nat','-S')
     order=[tokens(line) for line in nat.splitlines() if line.startswith('-A PREROUTING ')]
     return entries,order,ipv6_nat_paths(nat)
@@ -3428,6 +3433,8 @@ def wg_marked_only(fields):
 
 def wg_source_deny(rule,dev):
     """A plain IP quarantine sees exactly the same source and interface after DNAT."""
+    # iptables -S may spell out the default IPv4 REJECT response.
+    if rule[-4:]==['-j','REJECT','--reject-with','icmp-port-unreachable']:rule=rule[:-2]
     if rule[-2:] not in (['-j','DROP'],['-j','REJECT']):return False
     match=rule[:-2]
     if match[:2]==['-i',dev]:match=match[2:]
@@ -3587,7 +3594,7 @@ def wg_identities():
     return {r['id']:r for r in live}
 
 
-def wg_redirects(row,port,hosts,order,*,apply=False,allow_existing=True):
+def wg_redirects(row,port,hosts,order,*,apply=False,allow_existing=True,cold=False):
     """Reuse a rule only if its full match is present exactly once."""
     missing=[]
     for rule in wg_rules(row,port,hosts)[1]:
@@ -3598,6 +3605,8 @@ def wg_redirects(row,port,hosts,order,*,apply=False,allow_existing=True):
     if apply:
         for table,parent,tag,*opts in missing:ipt(table,'-A',parent,*opts)
         require(all(wg_exact(rule) for rule in missing),'Could not attach WireGuard DNS rules.')
+        if cold or any('udp' in rule for rule in missing):
+            wg_retire(row,hosts[1],53)
     return not missing
 
 
@@ -3689,7 +3698,10 @@ def wg_watch(rows,previous,healthy):
         # displaced guard must be repaired even if the VPN inventory fails.
         port,hosts,_=_ag6_base(None)
         firewall=wg_firewall()
-        live=wg_identities() if healthy else {}
+        # A pause or replacement can leave the same subnet and sockets in place.
+        # Keep only identities approved both at startup and on this pass.
+        selected=[r for r in wg_saved() if r in rows] if healthy else []
+        live={k:r for k,r in wg_identities().items() if r in selected} if selected else {}
         sockets={s for s in wg_sockets() if s[1].endswith((':53',f':{port}'))} if live else set()
         config=(D/'agh/AdGuardHome.yaml').stat()
         key=hashlib.sha256(repr((rows,port,hosts,firewall,live,sorted(sockets),config.st_ino,
@@ -3697,7 +3709,11 @@ def wg_watch(rows,previous,healthy):
         now=time.monotonic()
         if previous and key==previous[0] and 0<=now-previous[1]<FULL_CHECK_SECONDS:
             return previous
-        changed=wg_protect(rows,port,hosts,firewall[0],apply=True) is not firewall[0]
+        # A repair verifies a fresh filter listing. Use that policy, including
+        # any UniFi changes made while temporary guards were in place.
+        entries=wg_protect(rows,port,hosts,firewall[0],apply=True)
+        changed=entries is not firewall[0]
+        if changed:firewall=(entries,firewall[1],firewall[2])
         if live:
             wg_settings('verify')
             require(all((p,hosts[1]+':'+str(port)) in sockets for p in PROTOS),'Check the AdGuard listener')
@@ -3706,7 +3722,7 @@ def wg_watch(rows,previous,healthy):
         # Never leave a running resolver with an unprotected VPN allowlist.
         try:
             port,hosts,_=_ag6_base(None)
-            wg_protect(rows,port,hosts,wg_inputs(ipt('filter','-S','INPUT')),apply=True)
+            wg_protect(rows,port,hosts,wg_filter(ipt('filter','-S','INPUT')),apply=True)
         except V6_FAILURES:
             command('systemctl','--no-block','try-restart','ucgf-adguard.service')
             print('Rechecking WireGuard protection before starting AdGuard.',flush=True)
@@ -3714,28 +3730,29 @@ def wg_watch(rows,previous,healthy):
         wg_cleanup(rows)
         return None
     active=set()
+    retry=set()
+    # Pending cleanup is per server. A guard repair or another server's
+    # reconnect invalidates the cache without reviving already retired flows.
+    cleanup_due=previous[2]|previous[3] if previous else {r['id'] for r in rows}
     for row in rows:
         attaching=False
         try:
             if row!=live.get(row['id']):raise ValueError('Inactive server')
             wg_ready(row,port,hosts[1],firewall,sockets)
             attaching=True
-            existed=wg_redirects(row,port,hosts,firewall[1],apply=True)
-            if not existed or not previous or row['id'] not in previous[2]:
-                wg_retire(row,hosts[1],53)
+            cold=not previous or row['id'] not in previous[2]
+            existed=wg_redirects(row,port,hosts,firewall[1],apply=True,cold=cold)
             changed|=not existed
             active.add(row['id'])
         except V6_FAILURES:
-            # Nothing to detach on an already absent server with no rules.
-            if attaching or not previous or previous[0] is None or row['id'] in previous[2] or any(
-                    ipv6_label(r)==rule[2] for rule in wg_rules(row,port,hosts)[1] for r in firewall[1]):
-                try:
-                    wg_cleanup([row])
-                    changed|=attaching or bool(previous and row['id'] in previous[2]) or any(
-                        ipv6_label(r)==rule[2] for rule in wg_rules(row,port,hosts)[1] for r in firewall[1])
-                except V6_FAILURES:changed=True
+            # A firewall reload can bring back a stale redirect at any time.
+            listed=any(ipv6_label(r)==rule[2] for rule in wg_rules(row,port,hosts)[1] for r in firewall[1])
+            if attaching or listed or row['id'] in cleanup_due:
+                try:wg_cleanup([row])
+                except V6_FAILURES:retry.add(row['id'])
+                changed|=attaching or listed
     # Re-check all newly installed or removed rules on the next pass.
-    return (None if changed else key,now,active)
+    return (None if changed or retry else key,now,active,retry)
 
 
 def wg_command(action,args):
@@ -3776,7 +3793,7 @@ def wg_command(action,args):
         return
     wg_settings('verify')
     port,hosts,_=_ag6_base(None)
-    wg_protect(rows,port,hosts,wg_inputs(ipt('filter','-S','INPUT')),apply=True,rollback=True)
+    wg_protect(rows,port,hosts,wg_filter(ipt('filter','-S','INPUT')),apply=True,rollback=True)
 
 
 def main(action,*args):

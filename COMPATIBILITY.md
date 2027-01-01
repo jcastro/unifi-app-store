@@ -1,4 +1,4 @@
-# Gateway compatibility · 1.8.22
+# Gateway compatibility · 1.8.23
 
 The installer checks each gateway’s capabilities before making changes.
 

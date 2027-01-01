@@ -180,7 +180,7 @@ class Discovery(WireGuardCase):
             with self.subTest(name=name):
                 self.fw.links[1] = link(name, SERVER)
                 self.assertEqual(lan.wg_inventory(), [])
-        for changes in (dict(flags=['UP']), dict(flags=['POINTOPOINT']),
+        for changes in (dict(flags=['UP']), dict(flags=['POINTOPOINT']), dict(flags='UP,POINTOPOINT'),
                         dict(linkinfo={'info_kind': 'bridge'}), dict(linkinfo={})):
             with self.subTest(changes=changes):
                 self.fw.links[1] = dict(link('wgsrv1', SERVER), **changes)
@@ -380,6 +380,7 @@ class Firewall(WireGuardCase):
         client = '10.97.1.20/32'
         rules = [['-s', client, '-j', 'DROP'],
                  ['-i', 'wgsrv1', '-s', client, '-j', 'REJECT'],
+                 ['-s', client, '-i', 'wgsrv1', '-j', 'REJECT', '--reject-with', 'icmp-port-unreachable'],
                  ['-m', 'set', '--match-set', 'UBIOS_blocked_clients', 'src', '-j', 'DROP'],
                  ['-p', 'tcp', '--dport', '443', '-j', 'DROP'],
                  ['-i', 'wgclt1', '-j', 'DROP'], ['-j', 'LOG'], ['-j', 'ACCEPT']]
@@ -391,6 +392,8 @@ class Firewall(WireGuardCase):
     def test_uncertain_denies_and_dns_only_grants_never_widen_access(self):
         for rule in (['-p', 'udp', '--dport', '53', '-j', 'DROP'],
                      ['-p', 'tcp', '--dport', str(PORT), '-j', 'REJECT'],
+                     ['-s', '10.97.1.20/32', '-p', 'udp', '--dport', '53',
+                      '-j', 'REJECT', '--reject-with', 'icmp-port-unreachable'],
                      ['-s', '10.97.1.20/32', '-d', SERVER, '-j', 'DROP'],
                      ['!', '-d', PRIMARY, '-j', 'DROP'],
                      ['-m', 'set', '--match-set', 'UBIOS_group', 'dst', '-j', 'DROP'],
@@ -494,6 +497,25 @@ class Supervisor(WireGuardCase):
     def watch(self, state, healthy=True):
         return lan.wg_watch([self.row], state, healthy)
 
+    def test_lan_only_watcher_checks_for_vpn_selection_once_without_reading_it(self):
+        self.mock(lan, 'healthy')
+        policy = self.mock(lan, 'check_policy')
+        self.mock(lan.os, 'umask')
+        exists = self.mock(lan.os.path, 'lexists', wraps=lan.os.path.lexists)
+        read = self.mock(lan, '_ag6_read')
+        ticks = []
+        def tick(seconds):
+            ticks.append(seconds)
+            if len(ticks) == 3:
+                lan.FILE.unlink()
+        self.mock(lan.time, 'sleep', side_effect=tick)
+        lan.main('watch')
+        self.assertEqual(policy.call_count, 3)
+        self.assertEqual(sum(c.args == (self.scope,) for c in exists.call_args_list), 1)
+        read.assert_not_called()
+        self.command.assert_not_called()
+        self.ipt.assert_not_called()
+
     def test_healthy_cache_does_not_extend_deadline_or_ignore_profile_changes(self):
         state = self.start()
         self.fw.changes.clear()
@@ -562,6 +584,38 @@ class Supervisor(WireGuardCase):
         self.assertTrue(lan.ipv6_label(self.fw.changes[0][2]).endswith('-hold'))
         self.assertFalse(any(lan.ipv6_label(rule).endswith('-hold') for rule in chain))
 
+    def test_interrupted_guard_repair_keeps_both_servers_on_the_verified_path(self):
+        self.fw.add_server()
+        rows = lan.wg_inventory()
+        state = self.start(rows)
+        rule = lan.wg_rules(rows[0], PORT, ['127.0.0.1', PRIMARY])[0][0]
+        chain = self.fw.filter['INPUT']
+        chain.remove(list(rule[3:]))
+        hold = list(lan.ipv6_spare(rule)[3:])
+        chain.insert(0, hold)
+        self.retire.reset_mock()
+        self.ipt.reset_mock()
+        state = lan.wg_watch(rows, state, True)
+        self.assertIn(list(rule[3:]), chain)
+        self.assertNotIn(hold, chain)
+        self.assertEqual(state[2], {r['id'] for r in rows})
+        self.assertEqual(len(self.fw.redirects), 4)
+        self.retire.assert_not_called()
+        self.assertEqual(sum(c.args == ('filter', '-S') for c in self.ipt.call_args_list), 2)
+
+    def test_guard_repair_rechecks_a_policy_changed_during_the_write(self):
+        state = self.start()
+        self.fw.filter['INPUT'].pop(0)
+        def reprovision(table, action, fields):
+            if table == 'filter' and action == '-I':
+                self.fw.filter[lan.WG_ZONE] = [['-j', 'DROP']]
+            return False
+        self.fw.failure = reprovision
+        self.watch(state)
+        self.assertFalse(self.fw.redirects)
+        self.assertEqual(len(self.fw.guards), 8)
+        self.assertEqual(self.fw.filter[lan.WG_ZONE], [['-j', 'DROP']])
+
     def test_rekey_with_same_subnet_does_not_inherit_grant_and_other_server_stays_up(self):
         self.fw.add_server()
         rows = lan.wg_inventory()
@@ -585,6 +639,65 @@ class Supervisor(WireGuardCase):
         self.watch(state)
         self.assertEqual(len(self.fw.redirects), 2)
 
+    def test_primary_lan_loses_carrier_while_address_and_sockets_remain(self):
+        state = self.watch(self.start())
+        primary = self.fw.links[0]
+        primary['flags'].append('NO-CARRIER')
+        state = self.watch(state)
+        self.assertFalse(self.fw.redirects)
+        self.assertTrue(self.fw.guards)
+        primary['flags'].remove('NO-CARRIER')
+        primary['operstate'] = 'UNKNOWN'
+        self.assertEqual(self.watch(state)[2], {self.row['id']})
+
+    def test_inactive_link_with_address_releases_only_that_servers_flows(self):
+        self.fw.add_server()
+        rows = lan.wg_inventory()
+        state = lan.wg_watch(rows, self.start(rows), True)
+        server = self.fw.links[1]
+        for changes in (dict(operstate='DOWN'), dict(operstate='LOWERLAYERDOWN'),
+                        dict(carrier=0), dict(flags=[*server['flags'], 'NO-CARRIER'])):
+            with self.subTest(changes=changes):
+                self.retire.reset_mock()
+                self.fw.links[1] = dict(server, **changes)
+                state = lan.wg_watch(rows, state, True)
+                self.assertEqual(state[2], {rows[1]['id']})
+                self.assertEqual(len(self.fw.redirects), 2)
+                self.assertTrue(all('wgsrv2' in r for r in self.fw.redirects))
+                self.retire.assert_called_once_with(ipaddress.IPv4Network('10.97.1.0/24'), SERVER, PRIMARY, PORT)
+                self.assertFalse(lan.wg_report()['servers'][0]['active'])
+                self.fw.links[1] = dict(server, operstate='UNKNOWN')
+                state = lan.wg_watch(rows, state, True)
+                self.assertEqual(state[2], {r['id'] for r in rows})
+                self.assertEqual(len(self.fw.redirects), 4)
+
+    def test_warm_watcher_rechecks_saved_identity_even_with_identical_allowlist(self):
+        self.fw.add_server()
+        rows = lan.wg_inventory()
+        state = lan.wg_watch(rows, self.start(rows), True)
+        before = self.config.read_bytes()
+        self.fw.keys['wgsrv1'] = public_key(3)
+        self.apply(lan.wg_inventory())
+        self.fw.keys['wgsrv1'] = public_key(1)
+        self.assertEqual(self.config.read_bytes(), before)
+        state = lan.wg_watch(rows, state, True)
+        self.assertEqual(state[2], {rows[1]['id']})
+        self.assertEqual(len(self.fw.redirects), 2)
+        self.assertTrue(all('wgsrv2' in r for r in self.fw.redirects))
+        # A previous watcher must not grant a replacement even if it is now live.
+        self.fw.keys['wgsrv1'] = public_key(3)
+        state = lan.wg_watch(rows, state, True)
+        self.assertEqual(state[2], {rows[1]['id']})
+        self.assertTrue(all('wgsrv2' in r for r in self.fw.redirects))
+        self.fw.keys['wgsrv1'] = public_key(1)
+        self.apply(rows)
+        state = lan.wg_watch(rows, state, True)
+        self.assertEqual(len(self.fw.redirects), 4)
+        self.apply({'paused': rows})
+        state = lan.wg_watch(rows, state, True)
+        self.assertFalse(state[2] or self.fw.redirects)
+        self.assertTrue(self.fw.guards)
+
     def test_repeated_stale_redirects_after_disconnect_are_always_detached(self):
         state = self.start()
         old = self.fw.redirects
@@ -603,6 +716,21 @@ class Supervisor(WireGuardCase):
         self.watch(state)
         self.assertEqual(len(self.fw.redirects), 2)
 
+    def test_tcp_only_repair_does_not_depend_on_udp_cleanup(self):
+        state = self.watch(self.start())
+        udp, tcp = self.fw.redirects
+        self.fw.nat['PREROUTING'].remove(tcp)
+        self.retire.reset_mock()
+        self.retire.side_effect = ValueError('Busy')
+        state = self.watch(state)
+        self.assertEqual(state[2], {self.row['id']})
+        self.assertEqual(self.fw.redirects, [udp, tcp])
+        self.retire.assert_not_called()
+        self.retire.side_effect = None
+        self.fw.nat['PREROUTING'].remove(udp)
+        self.watch(state)
+        self.retire.assert_called_once_with(ipaddress.IPv4Network('10.97.1.0/24'), SERVER, SERVER, 53)
+
     def test_retry_udp_cleanup_even_after_nat_rules_are_gone(self):
         state = self.start()
         self.retire.reset_mock()
@@ -613,6 +741,34 @@ class Supervisor(WireGuardCase):
         self.watch(state)
         self.assertEqual(self.retire.call_count, 2)
         self.retire.assert_called_with(ipaddress.IPv4Network('10.97.1.0/24'), SERVER, PRIMARY, PORT)
+
+    def test_retry_only_the_disconnected_server_with_unfinished_cleanup(self):
+        self.fw.add_server()
+        rows = lan.wg_inventory()
+        state = self.start(rows)
+        del self.fw.links[1:]
+        self.retire.reset_mock()
+        self.retire.side_effect = [ValueError('Busy'), None, None, None]
+        for _ in range(3):
+            state = lan.wg_watch(rows, state, True)
+            self.assertFalse(self.fw.redirects)
+        self.assertEqual([c.args[1] for c in self.retire.call_args_list],
+                         [SERVER, '10.97.2.1', SERVER])
+
+    def test_repairing_a_connected_server_does_not_repeat_other_cleanup(self):
+        self.fw.add_server()
+        rows = lan.wg_inventory()
+        state = self.start(rows)
+        self.fw.links.pop(1)
+        state = lan.wg_watch(rows, state, True)
+        self.retire.reset_mock()
+        for _ in range(2):
+            self.fw.nat['PREROUTING'] = [['-j', 'UBIOS_PREROUTING_JUMP']]
+            state = lan.wg_watch(rows, state, True)
+            self.assertEqual(state[2], {rows[1]['id']})
+            self.assertEqual(len(self.fw.redirects), 2)
+        self.assertEqual([c.args[1:] for c in self.retire.call_args_list],
+                         [('10.97.2.1', '10.97.2.1', 53)] * 2)
 
     def test_health_loss_preserves_lan_rules_and_retires_only_old_dns_flows(self):
         native = ['-i', 'br0', '-p', 'udp', '--dport', '53', '-j', 'UCGF_LAN_example']

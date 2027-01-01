@@ -38,7 +38,7 @@ def exercise(root):
     text = unit.decode()
     if text.count(precondition) != 1:
         raise ValueError('Check the gateway startup test')
-    text = text.replace(precondition,'ExecCondition=/usr/bin/true').replace('/data/ucg-fiber',str(root))
+    text = text.replace(precondition,'ExecCondition=/bin/true').replace('/data/ucg-fiber',str(root))
     name = 'uas-ci-'+secrets.token_hex(5)+'.service'
     definition = root/name
     definition.write_text(text)

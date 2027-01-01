@@ -534,14 +534,24 @@ def controller_url(value):
         '/api' if parts.path.rstrip('/') == '/api' else '')
 
 
-def private_socket(address, timeout, source_address):
+def private_socket(address, timeout, source_address, *, preferred=None):
     """Keep the original TLS hostname, but only connect to a checked DNS result."""
     candidates = socket.getaddrinfo(*address, type=socket.SOCK_STREAM)
     require(candidates and source_address is None, 'Cannot resolve the external controller')
     for _, _, _, _, peer in candidates:
         private_address(ip.ip_address(peer[0]))
+    # Prefer the last verified peer only if it is still in this DNS answer.
+    # Reserve an attempt for the other family even with many A or AAAA records.
+    candidates = list(dict.fromkeys(candidates))
+    if preferred:
+        candidates.sort(key=lambda result: result[-1] != preferred)
+    for index, result in enumerate(candidates):
+        if result[0] != candidates[0][0]:
+            candidates.insert(1, candidates.pop(index))
+            break
+    candidates = candidates[:4]
     deadline = time.monotonic() + timeout
-    for family, kind, proto, _, peer in candidates[:4]:
+    for index, (family, kind, proto, _, peer) in enumerate(candidates):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
@@ -551,15 +561,18 @@ def private_socket(address, timeout, source_address):
             # A private AAAA answer can coexist with a disabled IPv6 stack.
             continue
         try:
-            sock.settimeout(remaining)
+            # A silent first address must leave time for the rest. TLS and
+            # HTTP keep their normal timeout once a TCP connection succeeds.
+            sock.settimeout(remaining / (len(candidates) - index))
             sock.connect(peer)
+            sock.settimeout(timeout)
             return sock
         except OSError:
             sock.close()
     raise Problem('Cannot reach the controller over HTTPS. Check its address and port')
 
 
-def connect_controller(controller='', pin=''):
+def connect_controller(controller='', pin='', *, preferred=None):
     """A first visit to an external controller fetches the certificate only."""
     host, port = '127.0.0.1', 443
     if controller:
@@ -571,7 +584,11 @@ def connect_controller(controller='', pin=''):
     context.verify_mode = ssl.CERT_NONE
     conn = http.client.HTTPSConnection(host, port, context=context, timeout=8)
     if controller:
-        conn._create_connection = private_socket
+        if preferred:
+            from functools import partial
+            conn._create_connection = partial(private_socket, preferred=preferred)
+        else:
+            conn._create_connection = private_socket
     try:
         conn.connect()
         conn.auto_open = False
@@ -658,14 +675,17 @@ class Controller:
             require(isinstance(pin, str) and DIGEST.fullmatch(pin), 'Verify the controller certificate first')
             require(controller_url(controller) == controller, 'Invalid controller address')
         self.controller = controller
+        self.peer = None
         self.prefix = '' if controller.endswith('/api') else PREFIX
         self.pin = pin
         self.csrf = ''
 
     def request(self, method, path, body=None, *, updated=None):
         require(path.startswith(('/api/', '/v2/api/')) and '..' not in path, 'Invalid UniFi endpoint')
-        conn, self.pin = connect_controller(self.controller, self.pin)
+        conn, self.pin = connect_controller(self.controller, self.pin, preferred=self.peer)
         try:
+            if self.controller:
+                self.peer = conn.sock.getpeername()
             headers = {'Accept': 'application/json', 'X-API-Key': self._key, 'Authorization': 'Bearer ' + self._key}
             if self.csrf:
                 headers['X-CSRF-Token'] = self.csrf
@@ -1066,12 +1086,25 @@ def verify_write(api, config, owner):
     remember(owner)
 
 
+def verify_external_write(api, owner):
+    """Recheck the adopted gateway and the policy before an external mutation."""
+    if 'target' not in owner:
+        return
+    verify_gateway(api, dict(owner['target'], site=owner['site']))
+    # Site and device discovery require separate HTTPS requests. A policy
+    # may have appeared or changed while waiting for those replies.
+    path, row = find_route(api, owner['site'], owner['id'])
+    require(path == owner['path'], 'UniFi policy API changed. Retry after Network is ready')
+    if owner['id'] is None:
+        require(row is None, 'A StopLiga policy appeared. Review it in UniFi before continuing')
+    else:
+        require(digest(normalize(row)) == owner['verified'],
+                'Policy changed outside StopLiga. Review it in UniFi before continuing')
+
+
 def write_policy(api, method, path, owner, body, updated):
     """Journal a write and cancel only a known unsent, expired request."""
-    # The controller can move hardware between sites during a feed fetch or
-    # a previous write. Recheck before journaling each external mutation.
-    if 'target' in owner:
-        verify_gateway(api, dict(owner['target'], site=owner['site']))
+    verify_external_write(api, owner)
     if updated is None:
         # Disabling or restoring a policy never requires a live feed.
         remember(owner)
@@ -1089,11 +1122,11 @@ def write_policy(api, method, path, owner, body, updated):
         raise
 
 
-def put(api, config, path, owner, desired, *, updated=None):
+def put(api, config, owner, desired, *, updated=None):
     # Save both valid hashes around the PUT. A lost reply can be reconciled
     # without replaying writes blindly or trusting a different controller.
     owner['pending'] = digest(desired)
-    write_policy(api, 'PUT', path + '/' + identifier(owner['id']), owner, desired, updated)
+    write_policy(api, 'PUT', owner['path'] + '/' + identifier(owner['id']), owner, desired, updated)
     verify_write(api, config, owner)
 
 
@@ -1143,7 +1176,7 @@ def reconcile(api, config, hosts, *, updated=None):
     changed = desired != row
     if changed:
         del row
-        put(api, config, path, owner, desired, updated=updated)
+        put(api, config, owner, desired, updated=updated)
     # Inventory and readback can outlast the feed even without a new PUT.
     if hosts and updated is not None:
         check_age(updated, int(time.time()))
@@ -1164,16 +1197,17 @@ def relinquish(api, config):
             _, row = find_route(api, config['site'])
             require(row is None, 'StopLiga policy without a saved ID. Review it in UniFi before removing the app')
         return
-    path, row, owner = current(api, config, removing=True)
+    _, row, owner = current(api, config, removing=True)
     if row and owner['original']:
         original = normalize(owner['original'])
         if row != original:
-            put(api, config, path, owner, original)
+            put(api, config, owner, original)
     elif row:
         if row['enabled']:
-            put(api, config, path, owner, dict(row, enabled=False))
-        if 'controller' in config:
-            verify_gateway(api, config)
+            put(api, config, owner, dict(row, enabled=False))
+        # The disable readback can discover a different supported API.
+        path = owner['path']
+        verify_external_write(api, owner)
         api.request('DELETE', path + '/' + identifier(owner['id']))
         _, after = find_route(api, config['site'], owner['id'], missing=True, absent_from=path)
         require(after is None, 'UniFi did not confirm removal. Retry before uninstalling')
