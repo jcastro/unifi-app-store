@@ -6,10 +6,12 @@
 
 Back up UniFi first. On your local network, open **UniFi Network → Devices → your gateway → Settings → Debug**. You can also use an existing local SSH session as root.
 
+On a UXG Fiber, open the gateway console even when Network runs on a separate server. Only [StopLiga](stopliga.md#external-controller-on-uxg-fiber) needs that server's private HTTPS address and an API key.
+
 Paste the [installer](../install.sh) command on the **gateway** and press **Enter**.
 
 ```sh
-( installer=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 https://raw.githubusercontent.com/jcastro/unifi-app-store/v1.8.20/install.sh) && bash -c "$installer" )
+( installer=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 https://raw.githubusercontent.com/jcastro/unifi-app-store/v1.8.21/install.sh) && bash -c "$installer" )
 ```
 
 If the line ends before `"$installer" )`, press **Ctrl+C** and paste it again.

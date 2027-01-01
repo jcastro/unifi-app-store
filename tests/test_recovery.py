@@ -428,6 +428,37 @@ refresh_panel @none rel.next update
                          ['validate','restart ucgf-panel.service','keep-lan'] +
                          ['restart ucgf-panel.service'] * 2)
 
+    def test_stopliga_rollback_validates_management_mode_before_stopping_services(self):
+        body=r'''
+if [[ $legacy == no ]]; then
+    echo 'CONTROLLER_MODE=external' >> "$C/manage"
+    echo '# --identity' >> "$C/local/stopliga.py"
+fi
+PLAN=stopliga
+deploy update
+: >events
+python3() {
+    case "${3:-}" in
+        --check) echo legacy >>events ;;
+        --identity)
+            echo "check $4" >>events
+            [[ $4 == "$CONTROLLER_MODE" && $5 == "$D/apps/stopliga.json" && $valid == yes ]] ;;
+    esac
+}
+restore_previous
+[[ $(readlink "$C") == rel.old ]]
+'''
+        for mode,legacy,valid,ok in (('local','yes','yes',True),('external','yes','yes',False),
+                                     ('local','no','yes',True),('external','no','yes',True),
+                                     ('local','no','no',False),('external','no','no',False)):
+            with self.subTest(mode=mode,legacy=legacy,valid=valid):
+                settings=f"CONTROLLER_MODE={mode} legacy={legacy} valid={valid}\n"
+                events=self.run_manager(settings+body,ok)
+                expected=['legacy'] if legacy=='yes' else ['check '+mode]
+                if legacy=='yes' and mode=='external':expected=[]
+                if ok:expected+=['stop ucgf-app-stopliga.service','start stopliga','checked']
+                self.assertEqual(events,expected)
+
     def test_scoped_update_and_rollback_preserve_the_live_panel_and_configuration(self):
         for plan in ('@none','stopliga','tailscale'):
             with self.subTest(plan=plan):

@@ -257,7 +257,7 @@ platform() {
     [[ $EUID = 0 && $(uname -s) = Linux ]] || die 'Root access on a Linux gateway required'
     need bash ss curl systemctl systemd-run timeout od sha256sum tar awk ip flock grep sed df dd tr install cmp findmnt dpkg-query ubnt-device-info
     [[ -d /data && -d /run/systemd/system ]] || die 'Unsupported · missing /data or systemd'
-    local model version version_id net='' packages info prefix arch options
+    local version version_id net='' packages info arch options label='UniFi OS'
     arch=$(uname -m)
     case "$arch" in
         aarch64|arm64) ARCH=arm64 ;;
@@ -265,24 +265,31 @@ platform() {
         armv7l|armv8l) ARCH=arm ;;
         *) die "Unsupported architecture · $arch" ;;
     esac
-    model=$(ubnt-device-info model 2>/dev/null || true)
-    version=$(ubnt-device-info firmware_detail 2>/dev/null || true)
-    prefix=$(printf "%s" "$model" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z0-9')
-    prefix=${prefix#UNIFI}
-    case "$prefix" in
-        CLOUDGATEWAY*|DREAMMACHINE*|DREAMROUTER*|DREAMWALL*|ENTERPRISEFORTRESSGATEWAY*|FORTRESSGATEWAY*|GATEWAY*|EXPRESS|EXPRESS7|UCG*|UDM*|UDR*|UDW*|UXG*|UX|UX7|EFG) ;;
-        *) die "Unsupported · unrecognized UniFi gateway model ($model)" ;;
-    esac
+    gateway_model || die 'Unsupported · unrecognized UniFi gateway model'
+    version=$(ubnt-device-info firmware_detail 2>/dev/null) || die 'Unsupported · cannot read gateway firmware'
     # Report the installed versions. Compatibility is determined by capabilities.
     local release='^([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})([.-][0-9]{1,12})*$'
-    [[ $version =~ $release ]] || die 'Unsupported · cannot identify UniFi OS'
+    if [[ $CONTROLLER_MODE == external ]]; then
+        [[ $ARCH == arm64 ]] || die 'Unsupported · Gateway Fiber requires ARM64'
+        label=Firmware
+        local vendor='^UXGA6AA\.ipq9574\.v([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})\.[0-9a-f]{7,12}\.[0-9]{6}\.[0-9]{4}$'
+        if [[ ${version#UBNT} =~ $vendor ]]; then version=${BASH_REMATCH[1]}; fi
+    fi
+    [[ $version =~ $release ]] || die "Unsupported · cannot identify $label"
     UOS=${BASH_REMATCH[1]}
-    MODEL_ID=$prefix
     # dpkg-query reads the package database once. A missing alias returns 1
     # alongside the installed records. A database error must stop the check.
     packages=$(dpkg-query -W -f='${Status} ${Version}\n' unifi-native unifi unifi-network 2>/dev/null) ||
         [[ $? == 1 ]] || die 'Unsupported · cannot read the package database'
     while IFS= read -r info; do
+        if [[ $CONTROLLER_MODE == external ]]; then
+            # A half-configured or installed package contradicts the hardware.
+            # Never infer an external controller from a failing local install.
+            case "$info" in
+                ''|"deinstall ok config-files "*|"purge ok not-installed "*) continue ;;
+                *) die 'Unsupported · unexpected local Network package on Gateway Fiber' ;;
+            esac
+        fi
         [[ $info == "install ok installed "* || $info == "hold ok installed "* ]] || continue
         info=${info#* installed }
         if [[ $info =~ ^[0-9]+: ]]; then info=${info#*:}; fi
@@ -291,6 +298,7 @@ platform() {
         [[ -z $net || $net == "$version_id" ]] || die 'Unsupported · conflicting Network packages'
         net=$version_id
     done <<< "$packages"
+    if [[ $CONTROLLER_MODE == external ]]; then net=external; fi
     [[ -n $net ]] || die 'Unsupported · cannot verify a local Network installation'
     NETWORK=$net
     need python3 stat readlink mktemp
@@ -302,7 +310,25 @@ platform() {
     options=$(findmnt -no OPTIONS -T /data)
     # Sandboxed startup checks can see read-only mounts under ProtectSystem.
     [[ -n $options && ,$options, != *,noexec,* && ( ${1:-} == boot || ( -w /data && ,$options, != *,ro,* ) ) ]] || die '/data must allow writes and execution'
-    log "$model · Linux $ARCH · UniFi OS $UOS · Network $NETWORK"
+    log "$MODEL_NAME · Linux $ARCH · $label $UOS · Network $NETWORK"
+}
+gateway_model() {
+    local LC_ALL=C upper
+    CONTROLLER_MODE=local
+    MODEL_NAME=$(ubnt-device-info model 2>/dev/null) || return 1
+    [[ $MODEL_NAME != *[[:cntrl:]]* ]] || return 1
+    upper=$(printf "%s" "$MODEL_NAME" | tr '[:lower:]' '[:upper:]') || return 1
+    MODEL_ID=${upper//[!A-Z0-9]/}
+    MODEL_ID=${MODEL_ID#UNIFI}
+    case "$MODEL_ID" in
+        UXGFIBER|GATEWAYFIBER|NEXTGENGATEWAYFIBER|UXGA6AA|UXGF)
+            # Removal of arbitrary punctuation must not identify a standalone gateway.
+            local exact='^(UNIFI[-_ ]?)?((UXG|(NEXT[-_ ]?GEN[-_ ]?)?GATEWAY)[-_ ]?FIBER|UXGA6AA|UXGF)$'
+            [[ $upper =~ $exact ]] || return 1
+            CONTROLLER_MODE=external ;;
+        CLOUDGATEWAY*|DREAMMACHINE*|DREAMROUTER*|DREAMWALL*|ENTERPRISEFORTRESSGATEWAY*|FORTRESSGATEWAY*|GATEWAY*|EXPRESS|EXPRESS7|UCG*|UDM*|UDR*|UDW*|UXG*|UX|UX7|EFG) ;;
+        *) return 1 ;;
+    esac
 }
 check_units() {
     if [[ -e $D || -L $D ]]; then marked || die "Existing $D belongs to another installation"; fi
@@ -713,7 +739,13 @@ external_rules() {
 }
 connectivity() {
     local cloud=unknown web=unknown routes dns
-    if ss -Htn state established | awk '$NF ~ /:8883$/{found=1} END{exit !found}'; then cloud=yes; fi
+    # Status and the standalone command can run without a previous preflight.
+    if [[ ${1:-} == status || ${1:-} == standalone ]]; then gateway_model || CONTROLLER_MODE=unknown; fi
+    if [[ ${CONTROLLER_MODE:-} == external ]]; then
+        # The controller owns the cloud session. Never count unrelated MQTT traffic.
+        if [[ ${1:-} == status ]]; then log 'UniFi Network · external controller'; fi
+    elif [[ ${CONTROLLER_MODE:-} == local ]] &&
+         ss -Htn state established | awk '$NF ~ /:8883$/{found=1} END{exit !found}'; then cloud=yes; fi
     if curl -q --noproxy '*' --max-time 5 --connect-timeout 3 -s -o /dev/null https://unifi.ui.com/; then web=yes; fi
     routes=$( { ip -4 route show table all | awk '$1=="default"'; external_rules; ip -6 route show default; } | sha256sum | cut -d' ' -f1)
     dns=$(sha256sum /etc/resolv.conf | cut -d' ' -f1) || dns=unknown
@@ -817,7 +849,7 @@ show() {
         verify_files local/stopliga.py
         python3 -IB "$C/local/stopliga.py" status || log 'Check StopLiga settings'
     fi
-    connectivity
+    connectivity status
 }
 # The LAN option never captures requests addressed to other DNS servers.
 scope() {
@@ -1567,6 +1599,9 @@ startup_check() {
         local)
             [[ " ${EXTRAS[*]} " == *" $2 "* ]] || die 'Local app is not selected'
             verify_files "local/$2.py" "local/$2.service"
+            if [[ $2 == stopliga ]]; then
+                python3 -IB "$C/local/stopliga.py" --identity "$CONTROLLER_MODE"
+            fi
             if [[ $2 == netbird ]]; then verify_files netbird; fi
             ;;
         *) die 'Unknown startup target' ;;
@@ -2106,6 +2141,10 @@ restore_previous() {
     update_scope "$backup"
     failed=$(readlink "$C")
     verify_release "$D/$prev"
+    if [[ $backup == "$D" && ${CONTROLLER_MODE:-} == external ]] &&
+       ! grep -Fq 'CONTROLLER_MODE=external' "$D/$prev/manage"; then
+        die 'The previous manager does not support gateways with an external controller. Current version kept.'
+    fi
     if [[ $backup == "$D" && -e $D/beta-technitium ]] && ! grep -Fq '    beta-technitium)' "$D/$prev/manage"; then
         die 'Remove Technitium in Apps before rolling back to this older manager.'
     fi
@@ -2140,7 +2179,11 @@ restore_previous() {
             die 'The previous manager does not support these Movistar settings. Current version kept.'
     fi
     if [[ "+$APPS+" == *+stopliga+* ]]; then
-        python3 -IB "$D/$prev/local/stopliga.py" --check "$D/apps/stopliga.json" >/dev/null 2>&1 ||
+        local -a validation=(--check)
+        if grep -Fq -- '--identity' "$D/$prev/local/stopliga.py"; then
+            validation=(--identity "$CONTROLLER_MODE")
+        fi
+        python3 -IB "$D/$prev/local/stopliga.py" "${validation[@]}" "$D/apps/stopliga.json" >/dev/null 2>&1 ||
             die 'The previous manager does not support these StopLiga settings. Current version kept.'
     fi
     if has_ag && [[ -f $D/panel.conf && ! -f $D/$prev/ui/panel_access.py ]] && grep -q '@' "$D/panel.conf"; then
@@ -2306,7 +2349,7 @@ check_local() {
             continue
         fi
         if [[ $key == stopliga ]]; then
-            python3 -IB local/stopliga.py --check "$settings"
+            python3 -IB local/stopliga.py --identity "$CONTROLLER_MODE" "$settings"
             log 'StopLiga settings checked. No policy changes.'
             continue
         fi
@@ -3051,7 +3094,7 @@ case "${1:-}" in
         cmp -s "$UNITS/ucgf-app-movistar.service" "$C/local/movistar.service" || die 'Repair the Movistar service first'
         "${ms[@]}" "${1#movistar-}" ;;
     doctor) doctor ;;
-    connectivity) connectivity ;;
+    connectivity) connectivity standalone ;;
     panel-inventory)
         platform boot
         printf 'UCG_ARCH=%s\nUCG_MODEL=%s\nUCG_OS=%s\nUCG_NETWORK=%s\nUCG_EXISTS=1\nUCG_BUSY=\n' "$ARCH" "$MODEL_ID" "$UOS" "$NETWORK"

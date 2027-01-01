@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import ssl
 import sys
 import time
@@ -496,9 +497,133 @@ def identifier(value):
     return value
 
 
+EXTERNAL = ('controller', 'site_id', 'gateway')
+PRIVATE = tuple(map(ip.ip_network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7')))
+
+
+def private_address(address):
+    require(any(address in net for net in PRIVATE), 'Use a private controller address on your LAN or VPN')
+
+
+def controller_url(value):
+    """Canonical HTTPS origin. /api explicitly selects direct Network instead of the OS proxy."""
+    from urllib.parse import urlsplit
+    error = 'Enter https:// plus the controller host and optional port, without a login or page path'
+    require(isinstance(value, str) and 0 < len(value) <= 300 and value.isascii()
+            and value.isprintable() and not re.search(r'[\s@\\?#%]', value), error)
+    try:
+        parts = urlsplit(value)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        raise Problem(error) from None
+    require(parts.scheme == 'https' and host and parts.path in ('', '/', '/proxy/network', '/proxy/network/',
+            '/api', '/api/') and port != 0, error)
+    try:
+        address = ip.ip_address(host)
+    except ValueError:
+        labels = host.split('.')
+        require(len(host) <= 253 and all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', item)
+                for item in labels) and re.search('[a-z]', labels[-1])
+                and not re.fullmatch(r'(?:0x[a-f0-9]+|\d+)(?:\.(?:0x[a-f0-9]+|\d+))*', host)
+                and labels[-1] != 'localhost', error)
+    else:
+        private_address(address)
+        host = f'[{address}]' if address.version == 6 else str(address)
+    require(parts.netloc.lower() == host + (f':{port}' if port else ''), error)
+    return 'https://' + host + (f':{port}' if port and port != 443 else '') + (
+        '/api' if parts.path.rstrip('/') == '/api' else '')
+
+
+def private_socket(address, timeout, source_address):
+    """Keep the original TLS hostname, but only connect to a checked DNS result."""
+    candidates = socket.getaddrinfo(*address, type=socket.SOCK_STREAM)
+    require(candidates and source_address is None, 'Cannot resolve the external controller')
+    for _, _, _, _, peer in candidates:
+        private_address(ip.ip_address(peer[0]))
+    deadline = time.monotonic() + timeout
+    for family, kind, proto, _, peer in candidates[:4]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            sock = socket.socket(family, kind, proto)
+        except OSError:
+            # A private AAAA answer can coexist with a disabled IPv6 stack.
+            continue
+        try:
+            sock.settimeout(remaining)
+            sock.connect(peer)
+            return sock
+        except OSError:
+            sock.close()
+    raise Problem('Cannot reach the controller over HTTPS. Check its address and port')
+
+
+def connect_controller(controller='', pin=''):
+    """A first visit to an external controller fetches the certificate only."""
+    host, port = '127.0.0.1', 443
+    if controller:
+        from urllib.parse import urlsplit
+        parsed = urlsplit(controller_url(controller))
+        host, port = parsed.hostname, parsed.port or 443
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    conn = http.client.HTTPSConnection(host, port, context=context, timeout=8)
+    if controller:
+        conn._create_connection = private_socket
+    try:
+        conn.connect()
+        conn.auto_open = False
+        cert = conn.sock.getpeercert(binary_form=True)
+        require(cert, 'Missing UniFi certificate')
+        fingerprint = hashlib.sha256(cert).hexdigest()
+        require(not pin or fingerprint == pin,
+                'Controller certificate changed. Verify the fingerprint and reconnect the API key' if controller
+                else 'Local certificate changed. Verify the gateway and reconnect the API key')
+        return conn, fingerprint
+    except BaseException:
+        conn.close()
+        raise
+
+
+def mac_address(value):
+    if isinstance(value, str):
+        value = value.lower().replace('-', ':')
+        if re.fullmatch('[a-f0-9]{12}', value):
+            value = ':'.join(value[i:i+2] for i in range(0, 12, 2))
+        if client_mac(value):
+            return value
+    raise Problem('Could not verify the gateway MAC address')
+
+
+def gateway_mac():
+    """Read the hardware identity before installation or service startup, never an interface alias."""
+    import subprocess
+    for args in (['ubnt-device-info', 'summary'], ['ubnt-tools', 'hwaddr']):
+        try:
+            raw = subprocess.check_output(args, timeout=4, stderr=subprocess.DEVNULL, text=True)
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            continue
+        if args[0] == 'ubnt-tools':
+            return mac_address(raw.strip())
+        matches = re.findall(r'^[ \t]*(?:Default |Base )?MAC(?: address)?[ \t]*:[ \t]*(\S+)[ \t]*$',
+                             raw, re.MULTILINE | re.IGNORECASE)
+        if matches:
+            values = {mac_address(item) for item in matches}
+            require(len(values) == 1, 'Multiple gateway identities. Check the device in UniFi')
+            return values.pop()
+    raise Problem('Cannot read the gateway hardware MAC. Check the gateway model')
+
+
 def validate(data):
-    require(isinstance(data, dict) and set(data) == {'site', 'vpn', 'clients', 'isp', 'pin', 'existing'},
+    fields = {'site', 'vpn', 'clients', 'isp', 'pin', 'existing'}
+    require(isinstance(data, dict) and set(data) in (fields, fields.union(EXTERNAL)),
             'Incomplete StopLiga settings')
+    if 'controller' in data:
+        require(controller_url(data['controller']) == data['controller'], 'Invalid controller address')
+        identifier(data['site_id'])
+        require(client_mac(data['gateway']), 'Invalid gateway identity')
     identifier(data['site'])
     identifier(data['vpn'])
     require(isinstance(data['pin'], str) and DIGEST.fullmatch(data['pin']), 'Invalid controller certificate')
@@ -525,27 +650,22 @@ class RetiredCollection(Unsupported):
 
 
 class Controller:
-    """The API key can travel only to the loopback HTTPS connection we inspected."""
+    """Only send credentials on the TLS connection whose certificate was checked."""
 
-    def __init__(self, key, pin=''):
+    def __init__(self, key, pin='', controller=''):
         self._key = key_value(key)
+        if controller:
+            require(isinstance(pin, str) and DIGEST.fullmatch(pin), 'Verify the controller certificate first')
+            require(controller_url(controller) == controller, 'Invalid controller address')
+        self.controller = controller
+        self.prefix = '' if controller.endswith('/api') else PREFIX
         self.pin = pin
         self.csrf = ''
 
     def request(self, method, path, body=None, *, updated=None):
         require(path.startswith(('/api/', '/v2/api/')) and '..' not in path, 'Invalid UniFi endpoint')
-        # UniFi ships a self-signed certificate. Pin the certificate from loopback
-        # on initial setup, and compare before sending any secret on each connection.
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        conn = http.client.HTTPSConnection('127.0.0.1', context=context, timeout=8)
+        conn, self.pin = connect_controller(self.controller, self.pin)
         try:
-            conn.connect()
-            fingerprint = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
-            require(not self.pin or fingerprint == self.pin,
-                    'Local certificate changed. Verify the gateway and reconnect the API key')
-            self.pin = fingerprint
             headers = {'Accept': 'application/json', 'X-API-Key': self._key, 'Authorization': 'Bearer ' + self._key}
             if self.csrf:
                 headers['X-CSRF-Token'] = self.csrf
@@ -556,7 +676,7 @@ class Controller:
             # Only raise ExpiredFeed before handing the request to HTTP.
             if updated is not None:
                 check_age(updated, int(time.time()))
-            conn.request(method, PREFIX + path, payload, headers)
+            conn.request(method, self.prefix + path, payload, headers)
             del payload
             response = conn.getresponse()
             if response.status in (401, 403):
@@ -762,10 +882,75 @@ def local_site(api):
     return identifier(sites[0].get('name'))
 
 
-def discover(key, pin='', site='', *, managed=False):
-    api = Controller(key, pin)
-    if not site:
+def controller_sites(api):
+    rows = api.records('/api/self/sites')
+    require(rows and len(rows) <= 512, 'Use an API key scoped to the gateway site')
+    sites, names, ids = [], set(), set()
+    for row in rows:
+        site, uid = identifier(row.get('name')), record_id(row)
+        require(site not in names and uid not in ids, 'Duplicate UniFi site. Check the controller')
+        names.add(site)
+        ids.add(uid)
+        sites.append(dict(site=site, site_id=uid, name=label(row.get('desc'), site)))
+    return sites
+
+
+def target(config):
+    """Certificate rotation must preserve the controller, API mode, site ID and hardware."""
+    return {k: config[k] for k in EXTERNAL} if 'controller' in config else {}
+
+
+def external_api(key, data):
+    require(isinstance(data.get('controller'), str) and data['controller']
+            and controller_url(data['controller']) == data['controller'], 'Invalid controller address')
+    return Controller(key, data['pin'], data['controller'])
+
+
+def verify_gateway(api, data):
+    site, uid = identifier(data['site']), identifier(data['site_id'])
+    require(any(s['site'] == site and s['site_id'] == uid for s in controller_sites(api)),
+            'The selected site changed or is unavailable. Check the controller and API key')
+    mac = data['gateway']
+    require(client_mac(mac), 'Invalid gateway identity')
+    # Scope the inventory read to the adopted hardware, even on a single-site controller.
+    prefix = '/api/s/' + site + '/stat/'
+    try:
+        rows = api.records(prefix + 'device/' + mac)
+    except Unsupported:
+        rows = api.records(prefix + 'device-basic')
+    matches = []
+    for row in rows:
+        try:
+            found = mac_address(row.get('mac'))
+        except Problem:
+            continue
+        if found == mac:
+            matches.append(row)
+    error = 'This site does not have the selected gateway online and adopted. Check the site and devices'
+    require(len(matches) == 1, error)
+    row = matches[0]
+    require(row.get('type') in ('ugw', 'uxg') and row.get('adopted') is True
+            and row.get('disabled', False) is False and row.get('site_id', uid) == uid
+            and type(row.get('state')) is int and row['state'] == 1, error)
+    if 'model' in row:
+        require(isinstance(row['model'], str) and re.fullmatch(
+            r'(?:UNIFI[-_ ]?)?(?:(?:UXG|(?:NEXT[-_ ]?GEN[-_ ]?)?GATEWAY)[-_ ]?FIBER|UXGA6AA|UXGF)',
+            row['model'], re.ASCII | re.IGNORECASE), error)
+
+
+def discover(key, pin='', site='', *, managed=False, external=None, reconnect=False):
+    info = {}
+    if external is not None:
+        info = dict(controller=external['controller'], site_id=identifier(external['site_id']), gateway=gateway_mac())
+        require(external.get('gateway', info['gateway']) == info['gateway'], 'Gateway hardware changed')
+        api = external_api(key, external)
+        verify_gateway(api, dict(info, site=site))
+    else:
+        api = Controller(key, pin)
+    if external is None and (not site or reconnect):
         site = local_site(api)
+    if reconnect:
+        return dict(info, site=site, pin=api.pin)
     vpns = vpn_clients(api, site)
     require(any(v['available'] for v in vpns.values()), 'Connect a VPN client in UniFi Network before setup')
     path, row = find_route(api, site)
@@ -774,7 +959,7 @@ def discover(key, pin='', site='', *, managed=False):
         route = normalize(row)
         require(managed or not route['enabled'], 'Stop your old sync and disable its StopLiga route in UniFi first')
         existing = dict(id=record_id(row), signature=digest(route))
-    return {'pin': api.pin, 'site': site, 'vpns': vpns, 'existing': existing,
+    return {**info, 'pin': api.pin, 'site': site, 'vpns': vpns, 'existing': existing,
             'api': 'v2' if path.startswith('/v2/') else 'legacy'}
 
 
@@ -837,6 +1022,7 @@ def current(api, config, *, removing=False, idle=None):
     owner = binding()
     if owner:
         require(owner.get('site') == config['site'], 'The configured site changed')
+        require(owner.get('target', {}) == target(config), 'The policy belongs to a different controller')
         require(owner.get('path') in tuple(template.format(config['site']) for template in COLLECTIONS),
                 'Invalid saved policy endpoint. Review StopLiga before continuing')
         # A partial journal must never turn an imported policy into a route
@@ -882,6 +1068,10 @@ def verify_write(api, config, owner):
 
 def write_policy(api, method, path, owner, body, updated):
     """Journal a write and cancel only a known unsent, expired request."""
+    # The controller can move hardware between sites during a feed fetch or
+    # a previous write. Recheck before journaling each external mutation.
+    if 'target' in owner:
+        verify_gateway(api, dict(owner['target'], site=owner['site']))
     if updated is None:
         # Disabling or restoring a policy never requires a live feed.
         remember(owner)
@@ -911,6 +1101,8 @@ def create(api, config, path, desired, *, updated):
     # Never POST an enabled policy. Verify the new ID and full policy first.
     initial = dict(desired, enabled=False)
     owner = dict(site=config['site'], path=path, id=None, original=None, verified=None, pending=digest(initial))
+    if 'controller' in config:
+        owner['target'] = target(config)
     try:
         response = write_policy(api, 'POST', path, owner, initial, updated)
     except Denied:
@@ -980,14 +1172,25 @@ def relinquish(api, config):
     elif row:
         if row['enabled']:
             put(api, config, path, owner, dict(row, enabled=False))
+        if 'controller' in config:
+            verify_gateway(api, config)
         api.request('DELETE', path + '/' + identifier(owner['id']))
         _, after = find_route(api, config['site'], owner['id'], missing=True, absent_from=path)
         require(after is None, 'UniFi did not confirm removal. Retry before uninstalling')
     remember(None)
 
 
-def client(obj):
-    return Controller(obj['key'], obj['active']['pin'])
+def client(obj, *, scheduled=False):
+    config = obj['active']
+    if 'controller' not in config:
+        return Controller(obj['key'], config['pin'])
+    # The sandbox cannot run ubnt-device-info. Its ExecCondition checks the
+    # hardware on startup. A manual operation must repeat that check itself.
+    if not scheduled:
+        require(gateway_mac() == config['gateway'], 'Gateway hardware changed. Check the saved site')
+    api = external_api(obj['key'], config)
+    verify_gateway(api, config)
+    return api
 
 
 def discard_uncommitted_import():
@@ -1007,12 +1210,20 @@ def configure(request):
             'Settings changed. Reopen StopLiga')
     old = saved()
     new = validate(request['new'])
+    if old:
+        previous = old['active']
+        require(target(previous) == target(new) and previous['site'] == new['site'],
+                'Remove the existing configuration before changing controller or site')
+        require(previous['pin'] == new['pin'] or
+                (request.get('reconnect') is True and request.get('key')),
+                'Verify the controller certificate and reconnect the API key')
     key = key_value(request.get('key') or (old or {}).get('key'))
     obj = dict(active=new, key=key)
     api = client(obj)
     if request.get('reconnect') is True:
         # Keep cleanup possible even when the previous VPN has been removed.
-        require(old and new == dict(old['active'], pin=new['pin']) and local_site(api) == new['site'],
+        require(old and new == dict(old['active'], pin=new['pin'])
+                and ('controller' in new or local_site(api) == new['site']),
                 'Reconnecting cannot change the site or policy')
         atomic(CONFIG, obj)
         return
@@ -1034,7 +1245,10 @@ def configure(request):
             original = normalize(row)
             require(not original['enabled'] and digest(original) == prior['signature'],
                     'Existing policy is active or changed. Review it first')
-            remember(dict(site=new['site'], path=path, id=prior['id'], original=original, verified=digest(original)))
+            owner = dict(site=new['site'], path=path, id=prior['id'], original=original, verified=digest(original))
+            if 'controller' in new:
+                owner['target'] = target(new)
+            remember(owner)
         else:
             require(row is None, 'A StopLiga policy appeared. Reopen setup to review it')
     try:
@@ -1052,16 +1266,15 @@ def clear(request=None, *, keep=False):
         require(request.get('revision') == revision(), 'Settings changed. Reopen StopLiga')
     obj = saved()
     if obj:
-        api = client(obj)
         if keep:
             # Missing local ownership is not proof that the policy is off.
-            reconcile(api, obj['active'], [])
+            reconcile(client(obj), obj['active'], [])
             (RUN/'suspended').touch(mode=0o600)
         else:
             # A power loss after DELETE must not make the worker recreate the policy.
             marker = WORK/'removing'
             atomic(marker, True)
-            relinquish(api, obj['active'])
+            relinquish(client(obj), obj['active'])
             atomic(CONFIG, None)
     else:
         discard_uncommitted_import()
@@ -1076,7 +1289,7 @@ def message(exc):
     if isinstance(exc, Problem):
         return str(exc)
     if isinstance(exc, Unsupported):
-        return 'Local Network API not available on this gateway'
+        return 'UniFi Network API unavailable. Check the controller address, API path and Network version'
     return 'Connection or response error. Check Network and the local API key'
 
 
@@ -1109,6 +1322,10 @@ def network_instance():
 
 def idle_check(api, config, previous, status):
     """Keep reading the policy table without logging a known invalid object every 20 minutes."""
+    if 'controller' in config:
+        # A local systemd invocation cannot identify a remote Network restart.
+        current(api, config)
+        return
     now = status['checked']
     previous = previous or {}
     absent = previous.get('absent')
@@ -1145,7 +1362,7 @@ def sync(force=False):
     status = dict(checked=now, routed=None)
     old = None
     try:
-        api = client(obj)
+        api = client(obj, scheduled=True) if 'controller' in config and not force else client(obj)
         try:
             path = RUN/'feed.json'
             profile = digest(config)
@@ -1249,18 +1466,30 @@ def scheduled_sync():
 def main(args):
     import signal
     signal.alarm(105)
-    if args == ['inspect']:
+    if args == ['certificate']:
+        controller = controller_url(json.loads(sys.stdin.buffer.read(1024))['controller'])
+        conn, pin = connect_controller(controller)
+        conn.close()
+        print(json.dumps(dict(controller=controller, pin=pin)))
+    elif args == ['sites']:
+        params = json.loads(sys.stdin.buffer.read(8192))
+        api = external_api(params['key'], params)
+        print(json.dumps(dict(sites=controller_sites(api))))
+    elif args == ['inspect']:
         params = json.loads(sys.stdin.buffer.read(8192))
         key = key_value(params['key'])
-        if params.get('reconnect') is True:
-            api = Controller(key)
-            print(json.dumps({'site': local_site(api), 'pin': api.pin}))
-        else:
-            print(json.dumps(discover(key)))
+        external = any(k in params for k in (*EXTERNAL, 'site', 'pin'))
+        if external:
+            require({'controller', 'site', 'site_id', 'pin'} <= params.keys(),
+                    'Incomplete external controller settings')
+        print(json.dumps(discover(key, site=params['site'] if external else '',
+                                  external=params if external else None, reconnect=params.get('reconnect') is True)))
     elif args == ['devices']:
         params = json.loads(sys.stdin.buffer.read(8192))
         if params.get('key'):
-            api = Controller(params['key'], params['pin'])
+            if any(k in params for k in EXTERNAL):
+                require('controller' in params, 'Incomplete external controller settings')
+            api = client(dict(active=params, key=params['key']))
             site = params['site']
         else:
             obj = saved()
@@ -1268,6 +1497,15 @@ def main(args):
         print(json.dumps(clients(api, site)))
     elif args == ['preview']:
         print(json.dumps(preview()))
+    elif len(args) in (2, 3) and args[0] == '--identity' and args[1] in ('local', 'external'):
+        obj = settings(Path(args[2]).read_bytes()) if len(args) == 3 else saved()
+        if obj:
+            external = args[1] == 'external'
+            require(('controller' in obj['active']) == external,
+                    'StopLiga settings do not match this gateway management mode')
+            if external:
+                require(obj['active']['gateway'] == gateway_mac(),
+                        'StopLiga settings do not belong to this external gateway')
     elif len(args) == 2 and args[0] == '--check':
         settings(Path(args[1]).read_bytes())
     elif args == ['status']:
@@ -1281,7 +1519,9 @@ def main(args):
             elif args == ['options']:
                 obj = saved()
                 require(obj, 'Configure StopLiga first')
-                print(json.dumps(discover(obj['key'], obj['active']['pin'], obj['active']['site'], managed=True)))
+                data = obj['active']
+                print(json.dumps(discover(obj['key'], data['pin'], data['site'], managed=True,
+                                          external=data if 'controller' in data else None)))
             elif args == ['edit']:
                 configure(json.loads(sys.stdin.buffer.read(16384)))
                 print('StopLiga · ' + sync(True))

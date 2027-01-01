@@ -1,4 +1,4 @@
-# Gateway compatibility · 1.8.20
+# Gateway compatibility · 1.8.21
 
 The installer checks each gateway’s capabilities before making changes.
 
@@ -9,7 +9,9 @@ The installer checks each gateway’s capabilities before making changes.
 | UCG Fiber | 6.1.12 | 11.1.65 | Automatic recovery of the store, AdGuard Home, Tailscale and StopLiga after an upgrade from 6.0.19 |
 | UCG Fiber | 6.0.19 | 11.1.61 | AdGuard Home and Tailscale running after reboot |
 | UCG Fiber | 6.0.19 | 11.1.65 | AdGuard Home and Tailscale stayed running during a Network update from 11.1.61. StopLiga sync was tested separately. |
-| UniFi Express 7 (UX7) | 5.2.17 | 10.6.111 | AdGuard Home and Tailscale passed isolated tests, separately and together. Tailscale remained signed out. |
+| UniFi Express 7 (UX7) | 5.2.17, 5.2.18 | 10.6.111 | AdGuard Home and Tailscale passed isolated tests, separately and together. Tailscale remained signed out. |
+
+**Experimental** · On [UXG Fiber](https://techspecs.ui.com/unifi/cloud-gateways/uxg-fiber) the store checks the gateway firmware and uses an external Network controller. A community member reported using AdGuard Home and Tailscale on this 2 GB model. The new [StopLiga integration](docs/stopliga.md#external-controller-on-uxg-fiber) has been tested with a simulated controller. Confirmation on an adopted UXG Fiber is pending. Other gateways without local Network are outside this test.
 
 [Movistar Triple VLAN](docs/movistar.md) is experimental. The lab tests used virtual interfaces on ARM64 Linux. The table above does not certify TV or phone service on a Movistar line.
 
@@ -23,7 +25,7 @@ The installer displays the following results.
 
 | Check | Requirement |
 | --- | --- |
-| Software | Identifiable UniFi OS and locally installed Network. Numeric release and build numbers are accepted. Unknown formats and conflicting packages stop setup. |
+| Software | Identifiable UniFi OS and locally installed Network, or recognized ARM64 UXG Fiber firmware with external Network. Unknown formats and conflicting packages stop setup. |
 | Console | Administrative Debug or local SSH, Linux with Bash, systemd 243+ (247+ for optional local apps), Python 3.9+, curl and standard UniFi utilities. |
 | Architecture | Little-endian ARM64, ARMv7 or x86-64. The installer checks binary headers and hashes. |
 | Storage | Writable, executable `/data` with at least 240 MiB free after staging. Leave additional space for downloads, app data, lists and recovery. |

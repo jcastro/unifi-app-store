@@ -28,6 +28,7 @@ For [#22](https://github.com/jcastro/unifi-app-store/issues/22), upgrade an AdGu
 - Restore the clock after a filter check, then simulate increasing swap use while systemd reports service status. Keep temporary headroom until both memory readings are safe.
 - Disconnect Teleport between dashboard discovery and socket setup. Verify local access, the original client restrictions and manual configuration rollback.
 - Expire a StopLiga feed during API work and HTTPS connection setup. Reject stale changes and reconcile uncertain writes before retrying.
+- On UXG Fiber, check private HTTPS discovery and cancel before entering a key. Test a rotated certificate, wrong site, offline gateway, site reassignment during a feed download, policy recovery and removal. Recheck that Cloud Gateways keep their local setup.
 - Simulate incomplete GitHub metadata and failed app downloads in different orders. Keep the last working installation and verify the retry schedule.
 - Interrupt a staged filter update during shutdown and on either side of the directory exchange. Preserve concurrent edits, check the next refresh and report any failed restart. Test a provisional 230 MiB limit with and without memory pressure.
 - Fail a dashboard check and an unrelated service together. Verify the recovery report, the remaining app checks and IPv6 restart eligibility separately.

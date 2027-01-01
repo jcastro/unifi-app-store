@@ -4,14 +4,14 @@ Run AdGuard Home, Tailscale and more directly on your UniFi gateway. Install **o
 
 ## Quick start
 
-Your gateway must run UniFi Network. Back up UniFi first. This community installer runs as root and may affect your warranty.
+Use a gateway that runs UniFi Network or a [UXG Fiber with an external controller](https://github.com/jcastro/unifi-app-store/blob/main/docs/stopliga.md#external-controller-on-uxg-fiber) (experimental). Back up UniFi first. This community installer runs as root and may affect your warranty.
 
 **1.** Open **UniFi Network → Devices → your gateway → Settings → Debug**. SSH can stay off.
 
 **2.** Paste this command and press **Enter**.
 
 ```sh
-( installer=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 https://raw.githubusercontent.com/jcastro/unifi-app-store/v1.8.20/install.sh) && bash -c "$installer" )
+( installer=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 https://raw.githubusercontent.com/jcastro/unifi-app-store/v1.8.21/install.sh) && bash -c "$installer" )
 ```
 
 **3.** Choose an app with **↑ ↓** and **Enter**. Review its settings and select **Continue → Install**.
@@ -27,7 +27,7 @@ Your gateway must run UniFi Network. Back up UniFi first. This community install
 | 🛡️ AdGuard Home | DNS | Block ads and create local DNS records. |
 | 🔗 Tailscale | VPN | Access your LAN remotely or use an exit node. Supports Headscale. |
 | 📺 Movistar Triple VLAN | ISP | Set up TV and phone in Spain. Requires internet on VLAN 6. **Experimental**. |
-| 🔀 StopLiga | VPN | Route affected IPs through an existing UniFi VPN. Requires a local API key. |
+| 🔀 StopLiga | VPN | Route affected IPs through an existing UniFi VPN. Requires a Network API key. |
 | 🌐 NetBird | VPN | Connect to NetBird Cloud or your own server. |
 | 🔎 Technitium DNS **Beta** | DNS | Filter DNS on selected networks. UCG Fiber only. |
 | 🌍 ZeroTier **Beta** | VPN | Join a private IPv4 network. UCG Fiber only. |
@@ -58,11 +58,13 @@ The store and installed stable apps update every 24 hours by default.
 | UCG Fiber | 6.1.12, 6.1.13 | 11.1.65 |
 | UCG Fiber | 6.0.19 | 11.1.61, 11.1.65 |
 | UniFi Dream Router 7 (UDR7) · App Store 1.8.17 | 6.2.7 | 11.1.69 |
-| UniFi Express 7 (UX7) · isolated tests only | 5.2.17 | 10.6.111 |
+| UniFi Express 7 (UX7) · isolated tests only | 5.2.17, 5.2.18 | 10.6.111 |
 
 ✅ On the UCG Fiber, apps stayed online during a Network update and restarted automatically after a UniFi OS upgrade.
 
 ✅ In a [community test on the UDR7](https://github.com/jcastro/unifi-app-store/issues/25), AdGuard Home worked on all networks.
+
+**UXG Fiber** · A community member reported running AdGuard Home and Tailscale on the 2 GB model. StopLiga's external controller support still needs confirmation on that hardware.
 
 ## But can it run DOOM?
 

@@ -5,7 +5,7 @@ cd "$(dirname "$0")" || exit 1
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 export PYTHONDONTWRITEBYTECODE=1
 echo 'UniFi App Store   ·   Legacy SSH menu'
-echo 'For UniFi gateways with local Network. Opening this menu makes no changes.'
+echo 'For supported UniFi gateways. Opening this menu makes no changes.'
 echo 'Management requires SSH. Direct HTTPS dashboard access works with SSH off.'
 python3 -c 'import sys; sys.exit(sys.version_info < (3,9))' || { echo 'Python 3.9 or later required.'; exit 1; }
 valid_gateway() {

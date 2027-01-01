@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.8.21](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.21) · 2027-01-01
+
+**Experimental UXG Fiber support**
+
+- Recognize the ARM64 UXG Fiber with an external UniFi Network controller. AdGuard Home and Tailscale need no controller credentials. Existing Cloud Gateways keep their local setup.
+- StopLiga 0.1.11 lets UXG Fiber users verify a private HTTPS controller and choose the site that adopted the gateway. It rechecks the site and gateway before each policy change, including removal.
+- Report the gateway firmware and external management mode in diagnostics. Keep the existing memory and service checks on the 2 GB model.
+
+The controller workflow passed simulated HTTPS tests. Confirmation on a physical UXG Fiber is pending. Updating from 1.8.20 restarts StopLiga if installed.
+
 ## [1.8.20](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.20) · 2027-01-01
 
 **More reliable DNS recovery and app updates**

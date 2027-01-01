@@ -556,7 +556,10 @@ def wizard(installed=False,add=False,new=None,*,restart_files=None):
         if password:
             w.next_page()
             w.heading('AdGuard Home','INSTALLED')
-            if 'unknown' in after.link[:2]:
+            if getattr(after,'external_controller',False) is True:
+                if after.link[1]!='yes':
+                    w.note('Internet HTTPS unconfirmed. Check the gateway connection.',tone='gold')
+            elif 'unknown' in after.link[:2]:
                 w.note('Cloud connection unconfirmed. Check https://unifi.ui.com/',tone='gold')
             if scopes:
                 w.detail('DNS filtering',', '.join(scope.split('=')[-1] for scope in scopes))

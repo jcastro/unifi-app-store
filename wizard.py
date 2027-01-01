@@ -373,10 +373,13 @@ def brand(where, installed=False, *, preview=False):
 
 def show_platform(facts):
     if not getattr(facts,'os_version',''):return
-    label=f'UniFi OS {facts.os_version}  /  Network {facts.network_version}  ·  {facts.compatibility}'
+    external=getattr(facts,'external_controller',False) is True
+    title='Firmware' if external else 'UniFi OS'
+    label=f'{title} {facts.os_version}  /  Network {facts.network_version}  ·  {facts.compatibility}'
     if selector.frame:
         selector.frame.platform=label
-        selector.frame.compact=f'OS {facts.os_version} · Network {facts.network_version}'
+        selector.frame.compact=('External · Experimental' if external else
+                                f'OS {facts.os_version} · Network {facts.network_version}')
         print('\0337\033[H',end='')
         selector.frame.header()
         print('\0338',end='',flush=True)
@@ -935,8 +938,17 @@ def verify_https(ssh,host):
 def ensure_link(before,after):
     if not before.link or not after.link:
         raise RuntimeError('Could not compare gateway connectivity.')
+    external=getattr(before,'external_controller',False) is True
+    if external != (getattr(after,'external_controller',False) is True):
+        raise RuntimeError('Gateway management changed. Verify the gateway and its controller.')
     if before.link[2:]!=after.link[2:] or any(a=='yes' and b!='yes' for a,b in zip(before.link[:2],after.link[:2])):
+        if external:
+            raise RuntimeError('Gateway connectivity, routes or DNS changed. Check the external controller.')
         raise RuntimeError('Gateway connectivity, routes or DNS changed. Check Site Manager before continuing.')
+    if external:
+        if after.link[1]=='yes':note('Internet HTTPS available. Check adoption on the external controller.',tone='muted')
+        else:note('Internet HTTPS unconfirmed. Check the gateway connection.',tone='gold')
+        return
     if 'unknown' in after.link[:2]:
         note('Cloud connection unconfirmed. Check Site Manager at https://unifi.ui.com/',tone='gold')
     else:
@@ -1215,8 +1227,9 @@ def display_status(output, *, preparing=False):
             continue
         if re.fullmatch(r'UCG_LINK=(yes|unknown) (yes|unknown) (?:[0-9a-f]{64}|unknown) (?:[0-9a-f]{64}|unknown)',line):
             tcp,web=line.partition('=')[2].split()[:2]
-            status_line('TCP 8883 · '+('detected' if tcp=='yes' else 'unconfirmed')+
-                  ' · HTTPS · '+('OK' if web=='yes' else 'unconfirmed'))
+            prefix=('Internet' if '· UniFi Network · external controller' in lines else
+                    'TCP 8883 · '+('detected' if tcp=='yes' else 'unconfirmed'))
+            status_line(prefix+' · HTTPS · '+('OK' if web=='yes' else 'unconfirmed'))
             continue
         if preparing and re.fullmatch(r'(?:udp|tcp) [0-9.]+(?:%[a-zA-Z0-9_.-]+)?:[0-9]+',line):
             # Show individual socket bindings only in diagnostics.
@@ -1392,7 +1405,12 @@ def status_summary(output, *, failed=False):
         add('Recovery','Check services · See Details','gold')
     elif '· Offline recovery · enabled' in report:add('Recovery','Automatic','green')
     link=after('UCG_LINK=')
-    if re.fullmatch(r'yes yes (?:[0-9a-f]{64}|unknown) (?:[0-9a-f]{64}|unknown)',link):
+    if '· UniFi Network · external controller' in report:
+        add('UniFi','External controller')
+        if re.fullmatch(r'(?:yes|unknown) yes (?:[0-9a-f]{64}|unknown) (?:[0-9a-f]{64}|unknown)',link):
+            add('Internet','HTTPS available','green')
+        else:add('Internet','HTTPS unconfirmed','gold')
+    elif re.fullmatch(r'yes yes (?:[0-9a-f]{64}|unknown) (?:[0-9a-f]{64}|unknown)',link):
         add('UniFi','Cloud checks passed','green')
     elif link or versions:add('UniFi','Check Site Manager','gold')
     warnings=[line for line in lines if line.startswith(('Warning · ','· HTTPS certificate expires ',
@@ -2164,12 +2182,15 @@ class MovistarStep:
         note('Remove configuration to stop these services and erase their settings.',tone='muted')
 
 
-def stopliga_key():
+def stopliga_key(*, external=False):
     import getpass
     import warnings
     from gateway.stopliga import key_value
     note('Create a local key in UniFi Network → Settings → Integrations.')
-    note('Use a dedicated key with permission to manage policies. It stays on this gateway.',tone='muted')
+    if external:
+        note('Use a dedicated key with policy access. It is saved on the gateway and sent to the verified controller.',tone='muted')
+    else:
+        note('Use a dedicated key with permission to manage policies. It stays on this gateway.',tone='muted')
     note('Press Enter with no key to go back.',tone='muted')
     with warnings.catch_warnings():
         warnings.simplefilter('error', getpass.GetPassWarning)
@@ -2195,7 +2216,7 @@ def app_command_error(stderr, fallback):
 
 def stopliga_call(ssh, action, request=None):
     """The source is bundled with the installer. Only stdin carries credentials."""
-    if action in ('inspect','devices','preview'):
+    if action in ('inspect','devices','preview','certificate','sites'):
         source = (ucg.ROOT/'gateway/stopliga.py').read_text()
         cmd = ['python3','-IB','-c',source,action]
     else:
@@ -2211,7 +2232,7 @@ def stopliga_call(ssh, action, request=None):
                     if action in ('info','status') else 'Could not complete StopLiga setup. Check Network and the key.')
         raise app_command_error(result.stderr, fallback)
     try:
-        if action in ('inspect','info','options','devices','preview'):
+        if action in ('inspect','info','options','devices','preview','certificate','sites'):
             data=json.loads(result.stdout)
             if not isinstance(data,dict):raise ValueError()
             if action=='info':
@@ -2219,14 +2240,81 @@ def stopliga_call(ssh, action, request=None):
                 if not re.fullmatch('[a-f0-9]{64}',data['revision']):raise ValueError()
                 if data['settings'] is not None:data['settings']=validate(data['settings'])
                 if data['route'] is not None:identifier(data['route'])
-            if action in ('inspect','options') and not re.fullmatch('[a-f0-9]{64}',data['pin']):
+            if action in ('inspect','options','certificate') and not re.fullmatch('[a-f0-9]{64}',data['pin']):
                 raise ValueError()
+            if action=='sites':
+                from gateway.stopliga import identifier,label
+                sites=data['sites']
+                if not isinstance(sites,list) or not 1<=len(sites)<=512:raise ValueError()
+                for site in sites:
+                    identifier(site['site'])
+                    identifier(site['site_id'])
+                    site['name']=label(site['name'],site['site'])
             return data
         line=result.stdout.decode().strip()
         if action=='status' and (not line.startswith('StopLiga · ') or not line.isprintable()):raise ValueError()
         return line
     except (ValueError,TypeError,KeyError,RecursionError):
         raise AppMenuError('Could not read the StopLiga response. Open Status and diagnostics.') from None
+
+
+def stopliga_external(ssh, previous=None):
+    """Verify the controller before prompting for a key. Never reuse a saved key here."""
+    from gateway.stopliga import controller_url,target,client_mac
+    if previous:
+        url=controller_url(previous['controller'])
+    else:
+        note('Enter the private HTTPS address of your UniFi console or OS Server, including its port.')
+        note('Example · https://192.168.10.2:11443   Enter to go back.',tone='muted')
+        url=ask_valid('Controller URL','',lambda raw: '' if raw in ('','\x1b') else controller_url(raw))
+        if not url:return None
+    cert=stopliga_call(ssh,'certificate',{'controller':url})
+    if cert.get('controller')!=url:
+        raise AppMenuError('Controller address changed. Start setup again.')
+    pin=cert['pin']
+
+    def review(page):
+        next_page()
+        cols=width()-2
+        lines=[url[i:i+cols] for i in range(0,len(url),cols)]
+        hint='Compare SHA-256 with the controller certificate before trusting it.'
+        lines.append(hint if cols>=len(hint) else 'Check server SHA-256')
+        lines.extend(pin[i:i+cols] for i in range(0,len(pin),cols))
+        rows=2 if width()>=len('Trust')+len('Cancel')+14 else 3
+        if page is not None and len(lines)+rows>selector.viewport().lines:
+            raise AppMenuError('Enlarge the terminal to check the full certificate fingerprint.')
+        for line in lines:note(line,tone='title')
+
+    if not actions('Trust',safe_default=True,review=review):return None
+    next_page()
+    detail('Controller',url)
+    key=stopliga_key(external=True)
+    if key is None:return None
+    request=dict(controller=url,pin=pin,key=key)
+    if previous:
+        request.update(site=previous['site'],site_id=previous['site_id'],gateway=previous['gateway'],reconnect=True)
+    else:
+        sites=stopliga_call(ssh,'sites',request)['sites']
+        index=1
+        if len(sites)>1:
+            labels=[s['name']+' · '+s['site'] for s in sites]
+            index=choice('Which site manages this gateway?',labels+['Back'])
+            if index>len(sites):return None
+        selected=sites[index-1]
+        request=dict(request,site=selected['site'],site_id=selected['site_id'])
+    detail('Site',request['site'])
+    note('Checking the adopted gateway in UniFi Network…')
+    data=stopliga_call(ssh,'inspect',request)
+    if (any(data.get(k)!=request[k] for k in ('controller','site','site_id','pin')) or
+            not client_mac(data.get('gateway')) or (previous and target(previous)!=target(data))):
+        raise AppMenuError('Controller, site or gateway changed. Current settings kept.')
+    return data,key
+
+
+def stopliga_target(settings):
+    if 'controller' in settings:
+        detail('Controller',settings['controller'])
+        detail('Site',settings['site'])
 
 
 @dataclass
@@ -2237,6 +2325,7 @@ class StopLigaStep:
     key: str = field(default='',repr=False)
 
     def show(self):
+        stopliga_target(self.answers)
         detail('VPN client',self.vpn_name)
         detail('Devices',', '.join(self.answers['clients']) or 'All clients')
         detail('ISP',self.answers['isp'] or 'All providers')
@@ -2251,22 +2340,31 @@ class StopLigaStep:
 
     @classmethod
     def collect(cls, apps, facts, host, registry, *, ssh, sample, previous=None):
-        from gateway.stopliga import validate
+        from gateway.stopliga import validate,target
         note('StopLiga by Jonatan Castro (@jcastro) · Independent gateway edition',tone='muted')
         note('Send only the affected IPs from Hayahora through a UniFi VPN client.')
         if not facts.gateway_python:
             raise ValueError('StopLiga requires Python 3.9 or later on the gateway.')
         old = previous or {}
         key = ''
+        external=getattr(facts,'external_controller',False) is True
+        if previous and ('controller' in old)!=external:
+            raise AppMenuError('StopLiga settings do not match this gateway management mode.')
         if sample is not None:
             data = sample['stopliga']
         elif previous:
             data = stopliga_call(ssh,'options')
+        elif external:
+            result=stopliga_external(ssh)
+            if not result:return None
+            data,key=result
         else:
             key = stopliga_key()
             if key is None:return None
             note('Checking UniFi and your VPN clients…')
             data = stopliga_call(ssh,'inspect',{'key':key})
+        if ('controller' in data)!=external or (previous and target(old)!=target(data)):
+            raise AppMenuError('Controller or gateway changed. Check the saved settings.')
         existing = old.get('existing') if previous else data['existing']
         if existing and not previous:
             heading('Existing StopLiga policy')
@@ -2307,7 +2405,7 @@ class StopLigaStep:
                 clients=[]
             else:
                 devices=(data['devices'] if sample is not None else stopliga_call(ssh,'devices',
-                         {'key':key,'site':data['site'],'pin':data['pin']}))
+                         {'key':key,'site':data['site'],'pin':data['pin'],**target(data)} if key else {}))
                 for mac in clients:devices.setdefault(mac,'Previously selected')
                 keys=sorted(devices,key=lambda m:(devices[m].casefold(),m))
                 if not keys:
@@ -2316,7 +2414,8 @@ class StopLigaStep:
                        initial=[keys.index(m) for m in clients],noun='device',limit=64)
                 if selected is None:return None
                 clients=[keys[i] for i in selected]
-        values=validate(dict(vpn=vpn,site=data['site'],pin=data['pin'],existing=existing,isp=isp,clients=clients))
+        values=validate(dict(vpn=vpn,site=data['site'],pin=data['pin'],existing=existing,
+                             isp=isp,clients=clients,**target(data)))
         if isp and isp not in counts:
             raise AppMenuError('Selected provider unavailable. Choose a provider from the current list.')
         return cls(values,vpns[vpn],counts[isp] if isp else preview['count'],key)
@@ -2352,6 +2451,7 @@ def stopliga_menu(act,ssh,facts,host):
     if act=='stopliga-info':
         note(stopliga_call(ssh,'status'))
         if old:
+            stopliga_target(old)
             detail('VPN client ID',old['vpn'])
             detail('Devices',', '.join(old['clients']) or 'All clients')
             detail('ISP',old['isp'] or 'All providers')
@@ -2369,12 +2469,19 @@ def stopliga_menu(act,ssh,facts,host):
         if not old:
             note('Settings changed. Reopen StopLiga to configure it.',tone='gold')
             return
-        key=stopliga_key()
-        if key is None:return resume_menu()
-        data=stopliga_call(ssh,'inspect',{'key':key,'reconnect':True})
+        if ('controller' in old)!=(getattr(facts,'external_controller',False) is True):
+            raise AppMenuError('StopLiga settings do not match this gateway management mode.')
+        if 'controller' in old:
+            result=stopliga_external(ssh,old)
+            if not result:return resume_menu()
+            data,key=result
+        else:
+            key=stopliga_key()
+            if key is None:return resume_menu()
+            data=stopliga_call(ssh,'inspect',{'key':key,'reconnect':True})
         if data['site']!=old['site']:
             raise AppMenuError('Different site. Current settings kept.')
-        if old['pin']!=data['pin']:
+        if 'controller' not in old and old['pin']!=data['pin']:
             note('The local certificate changed. Check its fingerprint before reconnecting.',tone='gold')
             detail('SHA-256',data['pin'])
         if actions('Reconnect',safe_default=True):
@@ -2595,6 +2702,10 @@ class Setup:
         if updates and not self.registry.local:
             note('Automatic updates · On for the store and stable apps · Every 24 hours',tone='muted')
         if preview:note('Preview only. Nothing will be downloaded or installed.',tone='gold')
+        policy=self.steps.get('stopliga')
+        if policy and 'controller' in policy.answers and selector.viewport().lines<24:
+            detail('Site',policy.answers['site'])
+            detail('VPN',policy.vpn_name)
         return actions('Install')
 
     def link(self, run, facts):

@@ -28,7 +28,7 @@ from profile_import import load_profile, merge, enabled_ids
 ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / ".cache"
 GATEWAY = ROOT / "gateway"
-VERSION = "1.8.20"
+VERSION = "1.8.21"
 generated_password = None
 HELPER_SHA = PLATFORMS["arm64"].helper_digest
 FILTERS = [
@@ -718,7 +718,7 @@ def execute(ssh, action, args=(), data=None, *, status_view=None, capture_errors
             elif (line in ("· Existing installation. Use status, update or repair.",
                            "· Additional recovery available with UniFi Common",
                            "· Offline recovery · checks installed services after startup")
-                  or re.fullmatch(r"· .+ · Linux \w+ · UniFi OS [0-9.]+ · Network [0-9.]+",line)):
+                  or re.fullmatch(r"· .+ · Linux \w+ · (?:UniFi OS [0-9.]+ · Network [0-9.]+|Firmware [0-9.]+ · Network external)",line)):
                 report(('platform',line),line,force=failed)
             elif re.fullmatch(r"· Available space · \d+ MiB in /data and \d+ MiB RAM",line):
                 # The preflight still checks memory on each run and reports low resources separately.
@@ -739,8 +739,12 @@ def execute(ssh, action, args=(), data=None, *, status_view=None, capture_errors
                 facts.sharing_view=lambda:sharing_view(ssh,facts,records)
         report('compatibility','Gateway ·',facts.compatibility)
         if facts.link:
-            report('site',"Site Manager · TCP 8883 connection", "detected" if facts.link[0]=='yes' else "unconfirmed",
-                  "· HTTPS", "OK" if facts.link[1]=='yes' else "unconfirmed")
+            status = "OK" if facts.link[1]=='yes' else "unconfirmed"
+            if facts.external_controller:
+                report('site',"External Network controller · Internet HTTPS",status)
+            else:
+                report('site',"Site Manager · TCP 8883 connection", "detected" if facts.link[0]=='yes' else "unconfirmed",
+                      "· HTTPS", status)
         if facts.custom:
             print("This gateway uses custom rules. Automatic updates are blocked.")
         return facts
@@ -784,7 +788,7 @@ sha256sum --quiet -c SHA256SUMS
 def main(argv=None, connection=None):
     from compat import restore_child_status
     restore_child_status()
-    p = argparse.ArgumentParser(description="UniFi App Store for supported gateways with local Network")
+    p = argparse.ArgumentParser(description="UniFi App Store for supported UniFi gateways")
     p.add_argument("--host", default="192.168.1.1", help="private LAN IP of the gateway (default 192.168.1.1)")
     p.add_argument("--ssh-port", type=int, default=22, help="console SSH port")
     p.add_argument("--identity", type=Path, help="local private key for SSH")

@@ -31,8 +31,31 @@ class Compatibility(unittest.TestCase):
                         ref.replace("6.0.19","7.0.0"),ref.replace("11.1.61","12.0.0")):
             self.assertEqual(compat.Facts.parse(changed).compatibility,"Compatible")
 
+    def test_gateway_fiber_reports_an_external_controller_without_betas(self):
+        raw=REPORT.replace("11.1.61","external")
+        for model in ("UXGFIBER","GATEWAYFIBER","NEXTGENGATEWAYFIBER","UXGA6AA","UXGF"):
+            with self.subTest(model=model):
+                f=compat.Facts.parse(raw+f"UCG_MODEL={model}\n")
+                self.assertTrue(f.external_controller)
+                self.assertEqual(f.network_version,"external")
+                self.assertEqual(f.compatibility,"Experimental")
+                self.assertFalse(compat.beta_apps(f.arch,f.model))
+        self.assertFalse(compat.Facts.parse(REPORT+"UCG_MODEL=UCGFIBER\n").external_controller)
+
+    def test_external_controller_must_match_an_unambiguous_gateway_fiber(self):
+        raw=REPORT.replace("11.1.61","external")
+        external=raw+"UCG_MODEL=UXGFIBER\n"
+        for report in (raw,raw+"UCG_MODEL=UCGFIBER\n",raw+"UCG_MODEL=GATEWAY\n",
+                       external.replace("arm64","arm"),external.replace("6.0.19","unknown"),
+                       external+"UCG_MODEL=UXGFIBER\n",external+"UCG_NETWORK=external\n",
+                       external+"UCG_NETWORK=11.1.61\n",external.replace("external","11.1.61"),
+                       external.replace("external","EXTERNAL"),external.replace("external","")):
+            with self.subTest(report=report),self.assertRaises(ValueError):
+                compat.Facts.parse(report)
+
     def test_ambiguous_singleton_fields_do_not_select_the_first_result(self):
         for name, a, b in [('LINK','yes yes routes dns','unknown yes routes dns'),
+                           ('MODEL','UXGFIBER','UCGFIBER'),
                            ('PEER','10.77.0.2','10.77.0.3'),('NETBIRD','ready','paused'),
                            ('MOVISTAR','active','empty'),('STOPLIGA','active','empty')]:
             with self.subTest(name=name),self.assertRaises(ValueError):

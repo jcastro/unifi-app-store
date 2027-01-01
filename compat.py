@@ -14,7 +14,7 @@ NB_SHA256 = "7715a3e396af81231412bfe63dbbd5ce6d1121532b8a56d0302f8a811da5b065"
 VENDORS = frozenset(('adguard', 'tailscale', 'netbird'))
 AGH = "v1.0.3"
 # The updater reads this JSON line without importing downloaded code.
-BUNDLED_VERSIONS = {"movistar": "0.2.6", "stopliga": "0.1.10"}
+BUNDLED_VERSIONS = {"movistar": "0.2.6", "stopliga": "0.1.11"}
 # Passive setup files in the local menu. Only a selected app gets a live unit.
 APP_TEMPLATES = {
     'adguard': ('adguard.service', 'dns.service', 'panel.service', 'panel.socket', 'lan.py'),
@@ -26,6 +26,7 @@ APP_TEMPLATES = {
 # Reference versions for display and the 1.4 updater protocol, never a runtime gate.
 OS_VERSION = "6.0.19"
 NETWORK_VERSION = "11.1.61"
+EXTERNAL_MODELS = frozenset(('UXGFIBER', 'GATEWAYFIBER', 'NEXTGENGATEWAYFIBER', 'UXGA6AA', 'UXGF'))
 PRIVATE = tuple(map(ipaddress.ip_network, ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]))
 
 
@@ -455,6 +456,10 @@ class Facts:
     def automatic(self):
         return self.app_auto and self.manager_auto
 
+    @property
+    def external_controller(self):
+        return self.arch == 'arm64' and self.model in EXTERNAL_MODELS and self.network_version == 'external'
+
     @classmethod
     def parse(cls, output):
         # Keep the neighbour table out of repeated field lookups.
@@ -469,6 +474,11 @@ class Facts:
         def values(name):
             prefix = "UCG_" + name + "="
             return [line[len(prefix):] for line in lines if line.startswith(prefix)]
+        def one(name, default=''):
+            records=values(name)
+            if len(records)>1:
+                raise ValueError(f"Ambiguous {name} diagnostics")
+            return records[0] if records else default
         arch = values("ARCH")
         if len(arch) != 1 or arch[0] not in PLATFORMS:
             raise ValueError("Cannot determine the gateway architecture")
@@ -477,8 +487,16 @@ class Facts:
             if len(parts)!=1 or not re.fullmatch(r'[0-9]{1,5}(?:\.[0-9]{1,5}){2}',parts[0]):
                 raise ValueError("Could not verify both UniFi versions")
             return parts[0]
-        os_version,network_version=software('OS'),software('NETWORK')
-        verified=(values('MODEL') in (['UCGFIBER'],['CLOUDGATEWAYFIBER']) and arch==['arm64']
+        os_version=software('OS')
+        model=one('MODEL')
+        external=model in EXTERNAL_MODELS
+        if external:
+            if arch!=['arm64'] or values('NETWORK')!=['external']:
+                raise ValueError("Cannot verify the external Network controller mode")
+            network_version='external'
+        else:
+            network_version=software('NETWORK')
+        verified=(model in ('UCGFIBER','CLOUDGATEWAYFIBER') and arch==['arm64']
                   and (os_version,network_version)==(OS_VERSION,NETWORK_VERSION))
         if values("EXISTS") not in (["0"], ["1"]) or len(values("BUSY")) != 1:
             raise ValueError("Incomplete diagnostics")
@@ -499,11 +517,6 @@ class Facts:
         if len(apps)!=1:
             raise ValueError("Unrecognized gateway app selection")
         REGISTRY.members(apps[0])
-        def one(name, default=''):
-            records=values(name)
-            if len(records)>1:
-                raise ValueError(f"Ambiguous {name} diagnostics")
-            return records[0] if records else default
         peer=one("PEER")
         if peer:
             try: peer=str(ipaddress.IPv4Address(peer))
@@ -528,12 +541,12 @@ class Facts:
                    values("LEGACY_FILTER")==["1"],values("PANEL_ACCESS")==["1"], tuple(neighbours),
                    values("CAN_ADD")==["1"],values("MANAGER_UPDATES")==["1"],values("MANAGER_AUTO")==["1"],
                    values("SAVED_ONLY")==["1"],os_version,network_version,
-                   'Verified' if verified else 'Compatible',app_auto=values("APP_AUTO")==["1"],
+                   'Experimental' if external else 'Verified' if verified else 'Compatible',app_auto=values("APP_AUTO")==["1"],
                    remove_one=values("REMOVE_ONE")==["1"],app_update=values("APP_UPDATE")==["1"],
                    movistar_mode=one("MOVISTAR","legacy"),
                    stopliga_mode=one("STOPLIGA","active"),
                    unified_updates=values("UNIFIED_UPDATES")==["1"],
-                   model=values("MODEL")[0] if len(values("MODEL"))==1 else "",
+                   model=model,
                    teleport=tuple(values('PANEL_TELEPORT')),
                    panel_read_only=values('PANEL_ACCESS')==['read-only'],
                    update_pending=values('UPDATE_PENDING')==['1'],
