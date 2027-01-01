@@ -884,7 +884,7 @@ def probe_settings(previous):
             lost_access=isinstance(dns,dict) and dns.get('allowed_clients')==[] and dns.get('disallowed_clients')==[]
         else:
             lost_access=all(b'\n  '+name+b': []\n' in previous for name in (b'allowed_clients',b'disallowed_clients'))
-    if scope is not None or lost_access:
+    if scope is not None or os.path.lexists(D/'wg-dns.json') or lost_access:
         # Refuse incompatible IPv6 settings before the manager stops live DNS.
         try:
             checked=_ag6_patch(updated,scope,scope,restore_empty=True)
@@ -1234,7 +1234,7 @@ def ipv6_dns_match(conditions,dev,addr,proto):
                     return None
                 hit=value in (proto,'all','0','17' if proto=='udp' else '6')
             elif option in ('-s','-d'):
-                network=ip.IPv6Network(value,strict=False)
+                network=type(addr.network)(value,strict=False)
                 if option=='-d':hit=addr.ip in network
                 elif addr.network.subnet_of(network):hit=True
                 elif addr.network.overlaps(network):
@@ -1257,9 +1257,12 @@ def ipv6_dns_match(conditions,dev,addr,proto):
 
 
 def ipv6_nat_conflict(paths,dev,address):
+    return native_nat_conflict(paths,dev,ip.IPv6Interface(address))
+
+
+def native_nat_conflict(paths,dev,addr):
     """Only follow chains reachable by DNS to this router. Never change UniFi rules."""
     if not paths:return False
-    addr=ip.IPv6Interface(address)
     for proto in PROTOS:
         pending=['UBIOS_PREROUTING_JUMP']
         seen=set()
@@ -1268,6 +1271,9 @@ def ipv6_nat_conflict(paths,dev,address):
             if chain in seen:continue
             seen.add(chain)
             for conditions,target,goto in paths.get(chain,()):
+                # WireGuard rules explicitly skip all non-zero routing marks.
+                # A native PBR redirect requiring a mark keeps its priority.
+                if addr.version==4 and wg_marked_only(conditions):continue
                 match=ipv6_dns_match(conditions,dev,addr,proto)
                 if match is False:continue
                 if target in ('DNAT','REDIRECT','NETMAP','ACCEPT','DROP','REJECT','QUEUE','NFQUEUE'):
@@ -1277,7 +1283,7 @@ def ipv6_nat_conflict(paths,dev,address):
     return False
 
 
-def ipv6_path(dev,entries):
+def input_path(entries,*,vpn=False,scope=None):
     # UniFi's native pre-hooks retain priority, including DNS policy routing.
     # Only the tagged restrictive listener guards are allowed ahead of them.
     path='INPUT'
@@ -1293,12 +1299,19 @@ def ipv6_path(dev,entries):
                 break
             if parent=='INPUT' and (rule in (['-j','ALIEN'],['-i','lo','-j','LO_IPS'])
                                   or rule[-2:]==['-j','DROP'] and '--dport' in rule and
-                                  re.fullmatch('ucgf6-[isdp][0-9a-f]{16}',ipv6_label(item))):
+                                  re.fullmatch(r'ucgfw-[idgpx][0-9a-f]{16}-[0-9.]{7,15}' if vpn
+                                               else 'ucgf6-[isdp][0-9a-f]{16}',ipv6_label(item))):
                 continue
+            if vpn and scope and (wg_source_deny(rule,scope[0]) or
+                    all(dns_deny_effect(rule,p,scope) for p in PROTOS)):continue
             require(parent=='UBIOS_INPUT_JUMP' and rule==['-j','UBIOS_DNS_PBR_JUMP'],
-                    'Unsupported IPv6 input policy')
+                    'Unsupported VPN input policy' if vpn else 'Unsupported IPv6 input policy')
         else:
-            raise ValueError('Missing UniFi IPv6 input path')
+            raise ValueError('Missing UniFi VPN input path' if vpn else 'Missing UniFi IPv6 input path')
+
+
+def ipv6_path(dev,entries):
+    input_path(entries)
     hooks=rules('filter',HOOK,entries)
     for rule in hooks:
         require(len(rule)==4 and rule[0]=='-i' and rule[2]=='-j' and
@@ -1482,6 +1495,14 @@ def ipv6_redirects(listing,targets):
 
 
 def ipv6_guards(drops,entries,apply,*,rollback=False):
+    return listener_guards(drops,entries,apply,rollback=rollback,ipv6=True)
+
+
+def listener_guards(drops,entries,apply,*,rollback=False,ipv6=False):
+    """Protect bound DNS sockets before the resolver opens. Never move a permit."""
+    firewall,check,delete,listing=(ip6t,ipv6_exact,ipv6_delete,ipv6_filter) if ipv6 else (
+        ipt,wg_exact,wg_delete,wg_inputs)
+    family='IPv6' if ipv6 else 'WireGuard'
     expected={rule[2]:rule for rule in drops}
     seen=set()
     displaced=set()
@@ -1501,34 +1522,34 @@ def ipv6_guards(drops,entries,apply,*,rollback=False):
             displaced.add(tag)
         elif tag in seen:
             displaced.add(tag)
-        elif ipv6_exact(expected[tag]):
+        elif (not ipv6 and wg_listed(expected[tag],row)) or check(expected[tag]):
             seen.add(tag)
     seen-=displaced
     missing=expected.keys()-seen
     if missing or holds:
-        require(apply,'Missing or displaced IPv6 listener protection')
+        require(apply,f'Missing or displaced {family} listener protection')
         added=[]
         try:
             for tag in sorted(missing):
                 rule=expected[tag]
-                moved=tag in displaced and ipv6_exact(rule)
+                moved=tag in displaced and check(rule)
                 if moved:
                     spare=ipv6_spare(rule)
-                    ip6t('filter','-I','INPUT',*spare[3:])
-                    require(ipv6_exact(spare),'Could not relocate IPv6 protection')
+                    firewall('filter','-I','INPUT',*spare[3:])
+                    require(check(spare),f'Could not relocate {family} protection')
                     holds.add(tag)
-                    ipv6_delete(rule)
-                ip6t('filter','-I','INPUT',*rule[3:])
+                    delete(rule)
+                firewall('filter','-I','INPUT',*rule[3:])
                 if not moved:added.append(rule)
-                require(ipv6_exact(rule),'Could not protect the IPv6 listener')
+                require(check(rule),f'Could not protect the {family} listener')
             for tag in holds:
-                ipv6_delete(ipv6_spare(expected[tag]))
-            return ipv6_guards(drops,ipv6_filter(ip6t('filter','-S')),False)
+                delete(ipv6_spare(expected[tag]))
+            return listener_guards(drops,listing(firewall('filter','-S')),False,ipv6=ipv6)
         except V6_FAILURES:
             # Only the pre-bind caller may remove new protections on failure.
             if rollback:
                 for rule in added:
-                    try:ipv6_delete(rule)
+                    try:delete(rule)
                     except V6_FAILURES:pass
             raise
     return entries
@@ -2051,6 +2072,7 @@ def config_binding():
     h.update(pin[0].encode())
     files=('ports.conf','address','extra-lans','allowed-dns','panel.conf')
     if os.path.lexists(D/'lan6.json'):files+=('lan6.json',)
+    if os.path.lexists(D/'wg-dns.json'):files+=('wg-dns.json',)
     for name in files:
         path=D/name
         require(not path.is_symlink(),'Unexpected configuration link')
@@ -2981,13 +3003,23 @@ def _ag6_fields(raw,start,end,indent):
     return fields
 
 
-def _ag6_patch(raw,old,new,*,restoring=False,restore_empty=False):
+def _ag6_patch(raw,old,new,*,restoring=False,restore_empty=False,wireguard=False):
     """Only edit the two managed DNS lists. All other YAML bytes remain intact."""
-    before=_ag6_scope(old)
-    after=_ag6_scope(new)
-    port,hosts,clients=_ag6_base(None if restoring else new)
+    # Both features share exactly one allowlist. Only the selected feature's
+    # entries may change. WireGuard never adds a listener or a dashboard IP.
+    port,hosts,clients=_ag6_base(None if restoring or wireguard else new)
+    if wireguard:
+        extra6=_ag6_scope(_ag6_read(D/'lan6.json',4096,optional=True))
+        hosts.extend(extra6[0])
+        clients.extend(extra6[1])
+        before=[],wg_sources(old)
+        after=[],wg_sources(new)
+    else:
+        clients.extend(wg_sources(_ag6_read(D/'wg-dns.json',4096,optional=True)))
+        before=_ag6_scope(old)
+        after=_ag6_scope(new)
     names=('bind_hosts','allowed_clients')
-    activating=bool(new) and not restoring
+    activating=bool(new) and not restoring and (not wireguard or bool(after[1]))
     document=None
     if raw.lstrip().startswith(b'{'):
         document=_ag6_json(raw)
@@ -3026,8 +3058,8 @@ def _ag6_patch(raw,old,new,*,restoring=False,restore_empty=False):
                 dns[name]=_ag6_json(chunk)
     require(type(dns['port']) is int and dns['port']==port,'Unexpected AdGuard DNS port')
     if activating:
-        require(dns.get('serve_plain_dns',True) is True and dns.get('aaaa_disabled',False) is False and
-                dns.get('use_dns64',False) is False and dns.get('disallowed_clients',[])==[],
+        require(dns.get('serve_plain_dns',True) is True and dns.get('disallowed_clients',[])==[] and
+                (wireguard or (dns.get('aaaa_disabled',False) is False and dns.get('use_dns64',False) is False)),
                 'Custom AdGuard DNS policy detected')
     changes={}
     for name,base,prior,desired in zip(names,(hosts,clients),before,after):
@@ -3065,12 +3097,14 @@ def _ag6_replace(path,previous,data):
     sync_dir(path.parent)
 
 
-def _ag6_settings(action,args):
+def _ag6_settings(action,args,*,wireguard=False):
     """The manager holds the service lock and stops AdGuard for stage and recovery."""
     import stat
     config=D/'agh/AdGuardHome.yaml'
-    scope=D/'lan6.json'
-    journal=D/'ipv6-pending'
+    scope=D/('wg-dns.json' if wireguard else 'lan6.json')
+    journal=D/('wg-dns-pending' if wireguard else 'ipv6-pending')
+    def patch(raw,old,new,**kwargs):
+        return _ag6_patch(raw,old,new,wireguard=wireguard,**kwargs)
     for folder in (D,config.parent):
         st=folder.lstat()
         require(stat.S_ISDIR(st.st_mode) and st.st_uid==os.geteuid() and not st.st_mode&0o022,
@@ -3085,15 +3119,16 @@ def _ag6_settings(action,args):
     raw=_ag6_read(config,16*1024**2)
     current=_ag6_read(scope,4096,optional=True)
     if action=='verify' and not pending:
-        _ag6_patch(raw,current,current)
+        patch(raw,current,current)
         return
     if action in ('check','stage'):
-        require(not pending,'An IPv6 operation is pending recovery')
+        require(not pending and not os.path.lexists(D/('ipv6-pending' if wireguard else 'wg-dns-pending')),
+                'A DNS operation is pending recovery')
         require(len(args[0])<=4096,'IPv6 selection too large')
         plan=_ag6_json(args[0])
         proposed=None if plan==[] else json.dumps(plan,separators=(',',':')).encode()
         require(plan is not None,'Invalid IPv6 plan')
-        changed=_ag6_patch(raw,current,proposed)
+        changed=patch(raw,current,proposed)
         require(len(changed)<=16*1024**2,'AdGuard configuration too large')
         if action=='check':return
         header=json.dumps([1,current.decode() if current else None,proposed.decode() if proposed else None,
@@ -3118,9 +3153,12 @@ def _ag6_settings(action,args):
     require(version==1 and current in (old,new),'IPv6 selection changed outside the manager')
     if action in ('verify','commit'):
         require(current==new,'Incomplete IPv6 operation')
-        _ag6_patch(raw,new,new)
+        patch(raw,new,new)
         if action=='verify':return
     else:
+        if wireguard and current is not None:
+            # A stop may have occurred after the new guards were installed.
+            wg_cleanup(wg_decode(current),guards=True)
         # AdGuard can legitimately reserialize YAML when started. Reverse only
         # our two fields if the user or AdGuard has changed anything else.
         if hashlib.sha256(raw).hexdigest()==after:
@@ -3128,8 +3166,8 @@ def _ag6_settings(action,args):
         elif raw==original:
             restored=raw
         else:
-            try:restored=_ag6_patch(raw,new,old,restoring=True)
-            except ValueError:restored=_ag6_patch(raw,old,old,restoring=True)
+            try:restored=patch(raw,new,old,restoring=True)
+            except ValueError:restored=patch(raw,old,old,restoring=True)
         _ag6_replace(config,raw,restored)
         _ag6_replace(scope,current,old)
     journal.unlink()
@@ -3263,7 +3301,490 @@ def ipv6_worker(parent_net):
                     except sp.TimeoutExpired:child.kill()
 
 
+# WireGuard remote access is separate from the LAN inventory. Keep this in
+# lan.py so an installed manager can upgrade its existing offline template.
+WG_SERVER=re.compile(r'wgsrv[0-9]{1,10}')
+WG_ZONE='UBIOS_VPN_LOCAL_USER'
+
+
+def wg_address(value):
+    a=ip.IPv4Interface(value)
+    require(str(a)==value and 16<=a.network.prefixlen<=30 and
+            any(a.network.subnet_of(n) for n in PRIVATE) and
+            a.ip not in (a.network.network_address,a.network.broadcast_address),
+            'Unsupported WireGuard server address')
+    return a
+
+
+def wg_decode(raw,*,include_paused=False):
+    if raw is None:return []
+    rows=_ag6_json(raw)
+    paused=isinstance(rows,dict) and set(rows)=={'paused'}
+    if paused:rows=rows['paused']
+    require(isinstance(rows,list) and 1<=len(rows)<=8,'Check the saved WireGuard servers')
+    devices=set()
+    networks=[]
+    for row in rows:
+        require(isinstance(row,dict) and set(row)=={'dev','addr','id'} and
+                all(isinstance(v,str) for v in row.values()) and WG_SERVER.fullmatch(row['dev']) and
+                re.fullmatch('[a-f0-9]{64}',row['id']),'Invalid WireGuard server')
+        a=wg_address(row['addr'])
+        require(row['dev'] not in devices and not any(a.network.overlaps(n) for n in networks),
+                'Overlapping or duplicate WireGuard servers')
+        devices.add(row['dev'])
+        networks.append(a.network)
+    require(len({r['id'] for r in rows})==len(rows),'Duplicate WireGuard selection')
+    return rows if include_paused or not paused else []
+
+
+def wg_saved(*,include_paused=False):
+    return wg_decode(_ag6_read(D/'wg-dns.json',4096,optional=True,private=True),include_paused=include_paused)
+
+
+def wg_sources(raw):
+    if raw is None:return []
+    addresses=_ag6_read(D/'address').split()+(_ag6_read(D/'extra-lans',optional=True) or b'').split()
+    lans=[ip.IPv4Interface(a.decode()).network for a in addresses]
+    networks=[wg_address(r['addr']).network for r in wg_decode(raw)]
+    require(not any(a.overlaps(b) for a in lans for b in networks),'WireGuard overlaps a local network')
+    return list(map(str,networks))
+
+
+def wg_device(r):
+    return (WG_SERVER.fullmatch(r.get('ifname','')) and
+            r.get('linkinfo',{}).get('info_kind')=='wireguard' and
+            {'UP','POINTOPOINT'}.issubset(r.get('flags',())))
+
+
+def wg_inventory():
+    """Never infer a server from a subnet, a key, or a WireGuard-like name alone."""
+    links=json.loads(command('ip','-j','-d','-4','addr','show'))
+    if not any(wg_device(r) for r in links):return []
+    routes=json.loads(command('ip','-j','-4','route','show','table','all'))
+    defaults=set()
+    for r in routes:
+        if r.get('dst') not in ('default','0.0.0.0/0'):continue
+        if r.get('type') in ('throw','prohibit','blackhole','unreachable'):continue
+        hops=r.get('nexthops',r.get('multipath',[r]))
+        if not hops or not all(n.get('dev') for n in hops):return []
+        if r.get('dev'):defaults.add(r['dev'])
+        defaults.update(n['dev'] for n in hops)
+    addresses={}
+    for rec in links:
+        addrs=[ip.IPv4Interface(f"{a['local']}/{a['prefixlen']}") for a in rec.get('addr_info',())
+               if a.get('family')=='inet']
+        require(rec['ifname'] not in addresses,'Ambiguous local interfaces')
+        addresses[rec['ifname']]=addrs
+    primary=ip.IPv4Interface(_ag6_read(D/'address').decode().strip())
+    owners=[r for r in links for a in addresses[r['ifname']] if a.ip==primary.ip]
+    if (len(owners)!=1 or primary not in addresses[owners[0]['ifname']] or
+            owners[0]['ifname'] in defaults or 'UP' not in owners[0].get('flags',()) or
+            'POINTOPOINT' in owners[0].get('flags',()) or
+            owners[0].get('linkinfo',{}).get('info_kind')=='wireguard'):return []
+    found=[]
+    for rec in links:
+        dev=rec['ifname']
+        if not wg_device(rec) or dev in defaults or len(addresses[dev])!=1:continue
+        try:
+            a=wg_address(str(addresses[dev][0]))
+            if any(a.network.overlaps(b.network) for name,group in addresses.items()
+                   for b in group if name!=dev):continue
+            # Reading only the public key prevents another server inheriting
+            # this grant if its interface name and subnet are reused.
+            public=command('wg','show',dev,'public-key').strip()
+            if not re.fullmatch('[A-Za-z0-9+/]{43}=',public):continue
+            identity=hashlib.sha256(f'{dev} {a} {public}'.encode()).hexdigest()
+            found.append(dict(dev=dev,addr=str(a),id=identity))
+        except V6_FAILURES:continue
+    return sorted(found,key=lambda r:r['dev'])
+
+
+def wg_inputs(listing):
+    return [tokens(line) for line in listing.splitlines() if line.startswith('-A INPUT ')]
+
+
+def wg_firewall():
+    prefixes=('-A '+HOOK+' ','-A '+WG_ZONE+' ','-A INPUT ','-A UBIOS_INPUT_JUMP ')
+    filt=ipt('filter','-S')
+    entries=[tokens(line) for line in filt.splitlines() if line.startswith(prefixes)]
+    nat=ipt('nat','-S')
+    order=[tokens(line) for line in nat.splitlines() if line.startswith('-A PREROUTING ')]
+    return entries,order,ipv6_nat_paths(nat)
+
+
+def wg_sockets():
+    out=command('ss','-H','-4','-lntu')
+    return {(r[0],r[4]) for line in out.splitlines() if len(r:=line.split())>=5}
+
+
+def wg_marked_only(fields):
+    for i,token in enumerate(fields):
+        if (token=='--mark' and i>=2 and fields[i-2:i]==['-m','mark'] and i+1<len(fields)
+                and (i==2 or fields[i-3]!='!') and re.fullmatch(r'0x[0-9a-f]+(/0x[0-9a-f]+)?',fields[i+1])):
+            number,_,mask=fields[i+1].partition('/')
+            if int(number,16)&int(mask or 'ffffffff',16):return True
+    return False
+
+
+def wg_source_deny(rule,dev):
+    """A plain IP quarantine sees exactly the same source and interface after DNAT."""
+    if rule[-2:] not in (['-j','DROP'],['-j','REJECT']):return False
+    match=rule[:-2]
+    if match[:2]==['-i',dev]:match=match[2:]
+    if match[-2:]==['-i',dev]:match=match[:-2]
+    if len(match)!=2 or match[0]!='-s':return False
+    try:ip.IPv4Network(match[1])
+    except ValueError:return False
+    return True
+
+
+def wg_ready(row,port,target,firewall,sockets):
+    dev=row['dev']
+    a=wg_address(row['addr'])
+    gw=str(a.ip)
+    endpoints=(gw,'0.0.0.0','*',gw+'%'+dev,'0.0.0.0%'+dev,'*%'+dev)
+    require(all(any((proto,v+':53') in sockets for v in endpoints) for proto in PROTOS),
+            'UniFi DNS must listen on this server over UDP and TCP.')
+    entries,order,native=firewall
+    scope=dev,a.network,a.ip,ip.IPv4Address(target),port
+    input_path(entries,vpn=True,scope=scope)
+    hooks=[]
+    for rule in rules('filter',HOOK,entries):
+        if rule[-2:] in (['-j','LOG'],['-j','NFLOG']):continue
+        if len(rule)>=2 and rule[0]=='-i':
+            pattern=rule[1]
+            if not (dev.startswith(pattern[:-1]) if pattern.endswith('+') else dev==pattern):
+                continue
+        hooks.append(rule)
+    require(len(hooks)==1 and hooks[0] in (['-i',dev,'-j',WG_ZONE],['-i','wgsrv+','-j',WG_ZONE]),
+            'Check the UniFi WireGuard server zone.')
+    # Never widen the VPN-to-gateway policy. Even a specific port-53 grant
+    # does not authorize an extra ACCEPT for a different destination.
+    for rule in rules('filter',WG_ZONE,entries):
+        if rule==['-j','ACCEPT']:break
+        if '-j' in rule and rule[rule.index('-j')+1:][:1] in (['LOG'],['NFLOG']):continue
+        if wg_source_deny(rule,dev):continue
+        if ('DROP' in rule or 'REJECT' in rule) and all(dns_deny_effect(rule,p,scope) for p in PROTOS):continue
+        raise ValueError('Check the VPN to Gateway DNS policy in UniFi.')
+    else:raise ValueError('Missing UniFi VPN to Gateway permission.')
+    require(not native_nat_conflict(native,dev,a),'UniFi already has a DNS rule for this VPN.')
+    paths=rules('nat','PREROUTING',order)
+    require(paths and paths[0]==['-j','UBIOS_PREROUTING_JUMP'] and
+            sum(path==paths[0] for path in paths)==1,'Unknown UniFi DNS rule order.')
+    expected={r[2] for r in wg_rules(row,port,['127.0.0.1',target])[1]}
+    for line,path in zip(order[1:],paths[1:]):
+        if len(path)==2 and path[0]=='-j' and path[-1] in ('ACCEPT','RETURN','DROP'):
+            raise ValueError('An earlier rule prevents VPN DNS filtering.')
+        if '-i' in path and '!' not in path:
+            name=path[path.index('-i')+1]
+            if not (dev.startswith(name[:-1]) if name.endswith('+') else name==dev):continue
+        if '-j' in path and path[path.index('-j')+1] in ('LOG','NFLOG'):continue
+        if '--dport' in path and '!' not in path:
+            value=path[path.index('--dport')+1]
+            if value.isdigit() and int(value)!=53:continue
+        label=ipv6_label(line)
+        require(label in expected,'A different NAT rule may handle WireGuard DNS.')
+
+
+def wg_rules(row,port,hosts):
+    """Only port 53 addressed to the server itself. Retain the peer's tunnel IP."""
+    dev=row['dev']
+    addr=wg_address(row['addr'])
+    gw,src=str(addr.ip),str(addr.network)
+    guards=[]
+    redirects=[]
+    target=hosts[1]
+    require(type(port) is int and 1024<=port<=65535,'Invalid DNS port')
+    for proto in PROTOS:
+        suffix=hashlib.sha256(f'{dev} {addr} {proto} {target} {port}'.encode()).hexdigest()[:16]
+        tag='ucgfw-n'+suffix
+        redirects.append(('nat','PREROUTING',tag,'-i',dev,'-s',src,'-d',gw+'/32','-p',proto,
+                          '--dport','53','-m','mark','--mark','0','-m','comment','--comment',tag,'-j','DNAT',
+                          '--to-destination',f'{target}:{port}'))
+        # A VPN subnet allowed by AdGuard must not also gain direct access
+        # to any of its private LAN sockets, even while filtering is paused.
+        for host in hosts[1:]:
+            checks=(('i',('!','-i',dev)),('d',('-m','conntrack','!','--ctstate','DNAT')),
+                    ('g',('-m','conntrack','!','--ctorigdst',gw)),
+                    ('p',('-m','conntrack','!','--ctorigdstport','53'))) if host==target else (('x',()),)
+            for code,extra in checks:
+                tag='ucgfw-'+code+suffix+'-'+host
+                guards.append(('filter','INPUT',tag,'-s',src,'-d',host+'/32','-p',proto,'--dport',
+                               str(port),*extra,'-m','comment','--comment',tag,'-j','DROP'))
+    return guards,redirects
+
+
+def wg_listed(rule,entry):
+    # Compare every field in the kernel's canonical -S output. Other
+    # iptables variants fall back to -C. A comment alone is never proof.
+    # This avoids spawning one process per listener, protocol and VPN.
+    table,parent,tag,*opts=rule
+    if table=='nat':
+        opts[0:6]=opts[2:6]+opts[:2]
+        opts[opts.index('--mark')+1]='0x0'
+    elif '!' in opts and opts[opts.index('!')+1]=='-i':
+        # The input interface is printed between the IPs and protocol.
+        opts[4:11]=opts[8:11]+opts[4:8]
+    i=opts.index('-p')+2
+    opts[i:i]=['-m',opts[i-1]]
+    return entry==['-A',parent,*opts]
+
+
+def wg_exact(rule):
+    table,parent,tag,*opts=rule
+    return ipt(table,'-C',parent,*opts,absent=True) is not None
+
+
+def wg_delete(rule):
+    table,parent,tag,*opts=rule
+    for _ in range(4):
+        if not wg_exact(rule):return
+        ipt(table,'-D',parent,*opts)
+    require(not wg_exact(rule),'Repeated WireGuard DNS rule')
+
+
+def wg_protect(rows,port,hosts,entries,*,apply,rollback=False):
+    guards=[r for row in rows for r in wg_rules(row,port,hosts)[0]]
+    return listener_guards(guards,entries,apply,rollback=rollback)
+
+
+def wg_retire(row,target,old_port):
+    a=wg_address(row['addr'])
+    gw=str(a.ip)
+    retire_udp(a.network,gw,gw if old_port==53 else target,old_port)
+
+
+def wg_cleanup(rows,*,guards=False):
+    if not rows:return
+    port,hosts,_=_ag6_base(None)
+    failed=False
+    for row in rows:
+        for rule in wg_rules(row,port,hosts)[1]:
+            try:wg_delete(rule)
+            except V6_FAILURES:failed=True
+        try:wg_retire(row,hosts[1],port)
+        except V6_FAILURES:failed=True
+    if guards and not failed:
+        for row in rows:
+            for rule in wg_rules(row,port,hosts)[0]:
+                try:
+                    wg_delete(rule)
+                    wg_delete(ipv6_spare(rule))
+                except V6_FAILURES:failed=True
+    require(not failed,'Check WireGuard DNS cleanup')
+
+
+def wg_settings(action,*args):
+    try:return _ag6_settings(action,args,wireguard=True)
+    except V6_FAILURES:
+        raise ValueError('Check the saved WireGuard servers, AdGuard access list and DNS recovery state.') from None
+
+
+def wg_identities():
+    """Only the live public identity can reattach, even after a reboot."""
+    live=wg_inventory()
+    require(len(live)<=32,'Too many WireGuard servers')
+    return {r['id']:r for r in live}
+
+
+def wg_redirects(row,port,hosts,order,*,apply=False,allow_existing=True):
+    """Reuse a rule only if its full match is present exactly once."""
+    missing=[]
+    for rule in wg_rules(row,port,hosts)[1]:
+        matches=[r for r in order if ipv6_label(r)==rule[2]]
+        require(not matches or (allow_existing and len(matches)==1 and
+                (wg_listed(rule,matches[0]) or wg_exact(rule))),'Review conflicting WireGuard DNS rules.')
+        if not matches:missing.append(rule)
+    if apply:
+        for table,parent,tag,*opts in missing:ipt(table,'-A',parent,*opts)
+        require(all(wg_exact(rule) for rule in missing),'Could not attach WireGuard DNS rules.')
+    return not missing
+
+
+def wg_report():
+    saved=wg_saved(include_paused=True)
+    paused=bool(saved and not wg_saved())
+    enabled=FILE.is_file() and not FILE.is_symlink()
+    try:live=wg_identities()
+    except V6_FAILURES:
+        if not saved:raise ValueError('Could not inspect WireGuard servers. Check UniFi Network.') from None
+        live={}
+    active=False
+    rows=[]
+    # No probing, YAML parsing or firewall inspection for a gateway without servers.
+    if live or saved:
+        port,hosts,_=_ag6_base(None)
+        try:
+            firewall=wg_firewall()
+            sockets=wg_sockets()
+        except V6_FAILURES:
+            firewall=None
+        if enabled and saved and not paused and firewall:
+            try:
+                wg_settings('verify')
+                wg_protect(saved,port,hosts,firewall[0],apply=False)
+                active=all((p,hosts[1]+':'+str(port)) in sockets for p in PROTOS)
+            except V6_FAILURES:pass
+        for row in [*saved,*(item for item in live.values() if item not in saved)]:
+            selected=row in saved
+            item=dict(row,available=False,selected=selected,active=False,reason='')
+            rows.append(item)
+            if live.get(row['id'])!=row:
+                item['reason']='Server offline or replaced. Saved selection kept.'
+            elif paused and not selected:
+                item['reason']='Resume DNS or remove paused servers before adding another.'
+            elif not firewall:
+                item['reason']='Could not verify the gateway DNS policy.'
+            else:
+                try:
+                    wg_ready(row,port,hosts[1],firewall,sockets)
+                    if not selected:
+                        wg_sources(json.dumps([*saved,row]).encode())
+                    present=wg_redirects(row,port,hosts,firewall[1],allow_existing=selected)
+                    if paused and selected:item['reason']='Paused. Resume local DNS or reselect this server.'
+                    item.update(available=True,active=enabled and selected and active and present)
+                except ValueError as exc:
+                    item['reason']=str(exc)
+                except V6_FAILURES:
+                    item['reason']='Could not verify this WireGuard server.'
+    # Ignore counters and whether an identical rule is being repaired. A new
+    # identity, different selection or changed eligibility invalidates a click.
+    view=[enabled,paused,[(r['id'],r['available'],r['selected']) for r in rows]]
+    token=hashlib.sha256(json.dumps(view).encode()).hexdigest()
+    return dict(revision=token,servers=rows,enabled=enabled)
+
+
+def wg_plan(revision,*ids):
+    report=wg_report()
+    require(re.fullmatch('[a-f0-9]{64}',revision) and revision==report['revision'],
+            'WireGuard servers changed. Reopen WireGuard DNS.')
+    by_id={s['id']:s for s in report['servers']}
+    before={k for k,s in by_id.items() if s['selected']}
+    require(len(ids)==len(set(ids)) and len(ids)<=8 and set(ids)<=by_id.keys()
+            and len(set(ids)^before)==1,'Change one WireGuard server at a time.')
+    for key in set(ids)-before:
+        require(report['enabled'] and by_id[key]['available'],'Check local DNS and the VPN server first.')
+        a=wg_address(by_id[key]['addr'])
+        retire_udp(a.network,str(a.ip),str(a.ip),53,check=True)
+    result=[{k:by_id[key][k] for k in ('dev','addr','id')} for key in ids]
+    if result and not (set(ids)-before) and not wg_saved():result={'paused':result}
+    return json.dumps(result,separators=(',',':'))
+
+
+def wg_transition(mode):
+    require(mode in ('pause','resume'),'Invalid DNS transition')
+    servers=wg_saved(include_paused=True)
+    if not servers or bool(wg_saved())==(mode=='resume'):return ''
+    return json.dumps(servers if mode=='resume' else {'paused':servers},separators=(',',':'))
+
+
+class WireGuardRestart(RuntimeError):
+    pass
+
+
+def wg_watch(rows,previous,healthy):
+    """Independent DNS fallback. No VPN error can remove a LAN DNS rule."""
+    try:
+        # Fingerprint live INPUT before any cached decision. A damaged or
+        # displaced guard must be repaired even if the VPN inventory fails.
+        port,hosts,_=_ag6_base(None)
+        firewall=wg_firewall()
+        live=wg_identities() if healthy else {}
+        sockets={s for s in wg_sockets() if s[1].endswith((':53',f':{port}'))} if live else set()
+        config=(D/'agh/AdGuardHome.yaml').stat()
+        key=hashlib.sha256(repr((rows,port,hosts,firewall,live,sorted(sockets),config.st_ino,
+                                  config.st_mtime_ns,config.st_size)).encode()).digest()
+        now=time.monotonic()
+        if previous and key==previous[0] and 0<=now-previous[1]<FULL_CHECK_SECONDS:
+            return previous
+        changed=wg_protect(rows,port,hosts,firewall[0],apply=True) is not firewall[0]
+        if live:
+            wg_settings('verify')
+            require(all((p,hosts[1]+':'+str(port)) in sockets for p in PROTOS),'Check the AdGuard listener')
+    except V6_FAILURES:
+        # An INPUT flush and a transient 'ip' failure can happen together.
+        # Never leave a running resolver with an unprotected VPN allowlist.
+        try:
+            port,hosts,_=_ag6_base(None)
+            wg_protect(rows,port,hosts,wg_inputs(ipt('filter','-S','INPUT')),apply=True)
+        except V6_FAILURES:
+            command('systemctl','--no-block','try-restart','ucgf-adguard.service')
+            print('Rechecking WireGuard protection before starting AdGuard.',flush=True)
+            raise WireGuardRestart()
+        wg_cleanup(rows)
+        return None
+    active=set()
+    for row in rows:
+        attaching=False
+        try:
+            if row!=live.get(row['id']):raise ValueError('Inactive server')
+            wg_ready(row,port,hosts[1],firewall,sockets)
+            attaching=True
+            existed=wg_redirects(row,port,hosts,firewall[1],apply=True)
+            if not existed or not previous or row['id'] not in previous[2]:
+                wg_retire(row,hosts[1],53)
+            changed|=not existed
+            active.add(row['id'])
+        except V6_FAILURES:
+            # Nothing to detach on an already absent server with no rules.
+            if attaching or not previous or previous[0] is None or row['id'] in previous[2] or any(
+                    ipv6_label(r)==rule[2] for rule in wg_rules(row,port,hosts)[1] for r in firewall[1]):
+                try:
+                    wg_cleanup([row])
+                    changed|=attaching or bool(previous and row['id'] in previous[2]) or any(
+                        ipv6_label(r)==rule[2] for rule in wg_rules(row,port,hosts)[1] for r in firewall[1])
+                except V6_FAILURES:changed=True
+    # Re-check all newly installed or removed rules on the next pass.
+    return (None if changed else key,now,active)
+
+
+def wg_command(action,args):
+    if action=='wg-dns-settings':return wg_settings(*args)
+    if action=='wg-dns-info':
+        require(not args,'Unexpected server details')
+        print(json.dumps(wg_report(),separators=(',',':')))
+        return
+    if action=='wg-dns-plan':
+        require(1<=len(args)<=9,'Missing WireGuard selection')
+        print(wg_plan(*args))
+        return
+    if action=='wg-dns-transition':
+        print(wg_transition(*args))
+        return
+    if action=='wg-dns-added':
+        require(len(args)==1,'Missing new server selection')
+        before={r['id'] for r in wg_saved(include_paused=True)}
+        after={r['id'] for r in (wg_decode(args[0],include_paused=True) if args[0]!='[]' else [])}
+        require(len(before^after)==1,'Select one server at a time')
+        print(next(iter(after-before),''))
+        return
+    if action=='wg-dns-verify':
+        report=wg_report()
+        require(args and set(args)<={r['id'] for r in report['servers'] if r['active']},
+                'Check WireGuard filtering, DNS and firewall settings.')
+        return
+    require(not args and action in ('wg-dns-guard','wg-dns-clear'),'Unknown WireGuard DNS action')
+    # A failed pre-bind cleanup preserves the paused rows for a later retry.
+    if action=='wg-dns-clear':
+        return wg_cleanup(wg_saved(include_paused=True),guards=True)
+    rows=wg_saved()
+    if not rows:
+        if wg_saved(include_paused=True):
+            wg_settings('verify')
+            try:wg_cleanup(wg_saved(include_paused=True),guards=True)
+            except V6_FAILURES:print('Retry WireGuard DNS cleanup on the next start.',flush=True)
+        return
+    wg_settings('verify')
+    port,hosts,_=_ag6_base(None)
+    wg_protect(rows,port,hosts,wg_inputs(ipt('filter','-S','INPUT')),apply=True,rollback=True)
+
+
 def main(action,*args):
+    if action.startswith('wg-dns-'):
+        os.umask(0o077)
+        try:return wg_command(action,args)
+        except (TypeError,KeyError,AttributeError,RecursionError,IndexError):
+            raise ValueError('Check WireGuard DNS configuration.') from None
     if action=='dns-journal':return dns_journal(*args)
     if action=='ipv6-resume':return ipv6_resume(*args)
     if action=='ipv6-worker':return ipv6_worker(*args)
@@ -3335,8 +3856,11 @@ def main(action,*args):
             ipv4_retire(rows,port,finish=True)
             return
     finally:
-        if action=='clear' and os.path.lexists(D/'lan6.json'):
-            ipv6_cleanup(ipv6_saved(),port)
+        if action=='clear':
+            try:
+                if os.path.lexists(D/'lan6.json'):ipv6_cleanup(ipv6_saved(),port)
+            finally:
+                if os.path.lexists(D/'wg-dns.json'):wg_cleanup(wg_saved())
     if action=='verify':
         check_policy(rows,port,verify=True)
         if args:
@@ -3365,6 +3889,12 @@ def main(action,*args):
         if os.path.lexists(D/'lan6.json'):
             try:selected=ipv6_saved()
             except V6_FAILURES:print('Native IPv6 DNS active · Invalid IPv6 selection',flush=True)
+        servers=[]
+        vpn=None
+        last_vpn=''
+        if os.path.lexists(D/'wg-dns.json'):
+            try:servers=wg_saved()
+            except V6_FAILURES:print('Check the saved WireGuard DNS selection.',flush=True)
         while FILE.exists():
             live=None
             try:
@@ -3418,6 +3948,19 @@ def main(action,*args):
                     if reason!=last6:print(reason,flush=True)
                     last6=reason
                     failures6=min(failures6+1,3)
+            if servers:
+                try:
+                    vpn=wg_watch(servers,vpn,not last)
+                    state='ready' if vpn and len(vpn[2])==len(servers) else 'waiting'
+                except WireGuardRestart:return
+                except V6_FAILURES:
+                    vpn=None
+                    state='cleanup'
+                if state!=last_vpn:
+                    if state=='waiting':print('Native DNS requested for unavailable WireGuard servers.',flush=True)
+                    elif state=='cleanup':print('Check WireGuard DNS rule cleanup.',flush=True)
+                    elif last_vpn:print('WireGuard DNS restored.',flush=True)
+                last_vpn=state
             # Retry a transient IPv6 failure promptly. A missing prefix may
             # persist indefinitely, so keep the idle cadence after two retries.
             time.sleep(3 if last or retry4 or 0<failures6<3 else 15)

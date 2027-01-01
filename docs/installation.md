@@ -11,7 +11,7 @@ On a UXG Fiber, open the gateway console even when Network runs on a separate se
 Paste the [installer](../install.sh) command on the **gateway** and press **Enter**.
 
 ```sh
-( installer=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 https://raw.githubusercontent.com/jcastro/unifi-app-store/v1.8.21/install.sh) && bash -c "$installer" )
+( installer=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 https://raw.githubusercontent.com/jcastro/unifi-app-store/v1.8.22/install.sh) && bash -c "$installer" )
 ```
 
 If the line ends before `"$installer" )`, press **Ctrl+C** and paste it again.
@@ -99,6 +99,10 @@ After any manual change, renew one device’s lease and test again. Manual or en
 To repeat the DHCP check, open **AdGuard Home → Change DNS networks** and choose **Continue** without changing the selection.
 
 </details>
+
+### WireGuard clients
+
+If a compatible UniFi WireGuard server is running, the installer offers [WireGuard DNS](maintenance.md#wireguard-dns) separately. Choose **Skip** to keep it off. You can enable it later from **AdGuard Home**.
 
 ### IPv6 DNS
 

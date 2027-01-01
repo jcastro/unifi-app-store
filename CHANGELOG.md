@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.8.22](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.22) · 2027-01-01
+
+**AdGuard Home for UniFi WireGuard clients**
+
+- Enable [WireGuard DNS](https://github.com/jcastro/unifi-app-store/blob/v1.8.22/docs/maintenance.md#wireguard-dns) during setup or from AdGuard Home. Each server is off by default. Existing LAN selections, client profiles and dashboard permissions stay unchanged.
+- Set client DNS to the server's tunnel IPv4 address. AdGuard sees each peer's VPN address for query logs and per-client rules.
+- Follow the same server across disconnects, withdraw filtering when DNS checks fail and require a new selection if the server is replaced. Pausing local DNS pauses VPN filtering too.
+
+This option is for the built-in UniFi WireGuard server. Outbound and site-to-site VPNs are excluded. Updating from 1.8.21 refreshes the DNS supervisor on gateways using AdGuard Home.
+
 ## [1.8.21](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.21) · 2027-01-01
 
 **Experimental UXG Fiber support**

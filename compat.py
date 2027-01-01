@@ -440,6 +440,8 @@ class Facts:
     model: str = ''
     beta_catalog: bool = False
     ipv6_dns: bool = False
+    wg_dns: bool = False
+    wg_dns_saved: bool = False
     netbird_mode: str = 'unlinked'
     technitium_beta: str = ''
     zerotier_beta: str = ''  # Older managers can only run a temporary store preview.
@@ -551,6 +553,8 @@ class Facts:
                    panel_read_only=values('PANEL_ACCESS')==['read-only'],
                    update_pending=values('UPDATE_PENDING')==['1'],
                    ipv6_dns=values("IPV6_DNS")==["1"],
+                   wg_dns=values("WG_DNS")==["1"],
+                   wg_dns_saved=values("WG_DNS_SAVED")==["1"],
                    netbird_mode=one("NETBIRD","unlinked"),
                    technitium_beta={('0',):'available', ('1',):'installed'}.get(tuple(values('TECHNITIUM_BETA')), ''),
                    zerotier_beta={('0',):'available', ('1',):'installed'}.get(tuple(values('ZEROTIER_BETA')), ''),

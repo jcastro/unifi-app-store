@@ -67,7 +67,7 @@ assert 'gateway.lan' in sys.modules
 
     def test_current_capabilities_once_each(self):
         self.assertCountEqual(self.features(ROOT/'gateway'),[
-            'manager','app','unified','catalog','technitium','zerotier','ipv6','movistar','remove','ts-routed'])
+            'manager','app','unified','catalog','technitium','zerotier','ipv6','movistar','remove','ts-routed','wg-dns'])
 
     def test_missing_legacy_and_symlinked_managers(self):
         with tempfile.TemporaryDirectory() as d:

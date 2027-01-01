@@ -11,7 +11,7 @@ Use a gateway that runs UniFi Network or a [UXG Fiber with an external controlle
 **2.** Paste this command and press **Enter**.
 
 ```sh
-( installer=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 https://raw.githubusercontent.com/jcastro/unifi-app-store/v1.8.21/install.sh) && bash -c "$installer" )
+( installer=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 https://raw.githubusercontent.com/jcastro/unifi-app-store/v1.8.22/install.sh) && bash -c "$installer" )
 ```
 
 **3.** Choose an app with **↑ ↓** and **Enter**. Review its settings and select **Continue → Install**.
@@ -24,7 +24,7 @@ Use a gateway that runs UniFi Network or a [UXG Fiber with an external controlle
 
 | App | Type | What it does |
 | --- | --- | --- |
-| 🛡️ AdGuard Home | DNS | Block ads and create local DNS records. |
+| 🛡️ AdGuard Home | DNS | Block ads and create local DNS records. Optional [WireGuard DNS](docs/maintenance.md#wireguard-dns). |
 | 🔗 Tailscale | VPN | Access your LAN remotely or use an exit node. Supports Headscale. |
 | 📺 Movistar Triple VLAN | ISP | Set up TV and phone in Spain. Requires internet on VLAN 6. **Experimental**. |
 | 🔀 StopLiga | VPN | Route affected IPs through an existing UniFi VPN. Requires a Network API key. |
@@ -32,7 +32,7 @@ Use a gateway that runs UniFi Network or a [UXG Fiber with an external controlle
 | 🔎 Technitium DNS **Beta** | DNS | Filter DNS on selected networks. UCG Fiber only. |
 | 🌍 ZeroTier **Beta** | VPN | Join a private IPv4 network. UCG Fiber only. |
 
-**AdGuard Home** preselects eligible networks except those marked **Device Guard**. Use **Space** to change the selection. Check dashboard access separately, including guests, and save the password shown once.
+**AdGuard Home** preselects eligible local networks except those marked **Device Guard**. Use **Space** to change the selection. Check dashboard access separately, including guests, and save the password shown once.
 
 ## Update UniFi App Store
 

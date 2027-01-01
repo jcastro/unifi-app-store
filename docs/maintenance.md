@@ -59,6 +59,18 @@ The gateway menu shows the network, interface, firewall zone and DHCP name when 
 
 Keep the selection unchanged to [check DHCP](installation.md#check-dns-before-changing-dhcp) without applying changes. Manage [Tailscale DNS](tailscale.md#dns) separately.
 
+## WireGuard DNS
+
+Use AdGuard Home on a phone or laptop connected to the built-in UniFi WireGuard server. This is **off by default**, even if you filter every LAN.
+
+1. Enable DNS for a local network. In **AdGuard Home → WireGuard DNS**, select a server and choose **Enable**. AdGuard may restart briefly.
+2. On each client, set **DNS** to the **Client DNS** address shown by the store. This is the server’s address inside the tunnel. With split tunneling, include that address in the peer’s **AllowedIPs**. Reconnect.
+3. Look up `example.org` on the client. Check the VPN address in **AdGuard Home → Query Log**. Private DNS, other resolvers and logging preferences can affect what you see.
+
+The store filters IPv4 UDP and TCP requests to that server on port 53. It keeps each client’s tunnel address and does not change VPN profiles, routes or dashboard permissions. Existing UniFi policy still applies. The option requires an active UniFi WireGuard server with a separate private subnet, native DNS and a supported VPN-to-gateway policy. Outbound VPNs and site-to-site links are excluded.
+
+Choose **Disable** to remove a server. Pausing local DNS also pauses VPN filtering. If you replace a server or change its address or key, remove the old selection and enable the new one.
+
 ## Change dashboard access
 
 Open **AdGuard Home → Change dashboard access**. **Saved HTTPS access** lists the approved networks and devices. Enter a network number, an IPv4 address or `?` to list devices. Combine entries with commas, such as `1,E3`.

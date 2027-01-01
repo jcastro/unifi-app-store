@@ -167,6 +167,8 @@ def reenable(facts,run):
         w.resume_menu()
         return
     ucg.execute([],'lan-preview',scopes)
+    if getattr(facts,'wg_dns_saved',False) is True:
+        w.note('Saved WireGuard servers will resume DNS filtering when ready.')
     if w.actions('Enable',safe_default=True):
         if (paused.is_symlink() or paused.exists()!=(raw is not None) or
                 (raw is not None and (paused.stat().st_size!=len(raw) or paused.read_bytes()!=raw))):
@@ -285,7 +287,7 @@ def edit_dns(*,ipv6=False,facts=None):
         raise ValueError('Custom DNS sources detected. Check the original configuration.')
     w.heading('AdGuard Home','LOCAL DNS')
     entries=live_dns_entries(entries,facts,rows)
-    w.note('Choose which devices or networks use AdGuard on port 53.')
+    w.note('Choose which local devices or networks use AdGuard on port 53.')
     if ipv6:w.note('Full networks include IPv6 where supported.',tone='muted')
     chosen=pick_dns_entries(entries,[entries.index(v) for v in current],facts)
     if chosen is None:
@@ -545,6 +547,7 @@ def wizard(installed=False,add=False,new=None,*,restart_files=None):
         if scopes:
             w.heading('AdGuard Home','DNS CHECK')
             after=apply_dns(scopes,facts,run)
+            if getattr(after,'wg_dns',False) is True:w.wireguard_menu([],installing=True)
         if w.REGISTRY.has(apps,'tailscale'):
             plan.link(run,facts)
             w.ensure_link(facts,run('doctor'))

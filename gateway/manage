@@ -42,7 +42,7 @@ lock() {
     # Never queue a deployment, network change or app operation.
     local options=(-n)
     case "${1:-}" in
-        netbird-info|stopliga-info|stopliga-status|movistar-info|ipv6-info|zerotier-info|technitium-info) options=(-w 8) ;;
+        netbird-info|stopliga-info|stopliga-status|movistar-info|ipv6-info|wg-dns-info|zerotier-info|technitium-info) options=(-w 8) ;;
     esac
     exec 9>/run/ucg-fiber.lock
     flock "${options[@]}" 9 || die 'Another operation is in progress'
@@ -430,6 +430,7 @@ menu_features() {
             if ($1=="beta-technitium)") print "technitium"
             if ($1=="beta-zerotier)") print "zerotier"
             if ($1=="ipv6-info|ipv6-apply)") print "ipv6"
+            if ($1=="wg-dns-info|wg-dns-set)") print "wg-dns"
             if ($1=="movistar-info|movistar-edit|movistar-check|movistar-clear)") print "movistar"
             if (index($0,"    remove-app) lock;")==1) print "remove"
             next
@@ -522,6 +523,11 @@ doctor() {
         if [[ -s $D/lan.json && ! -L $D/lan.json && ! -e $D/site-dns && ! -L $D/site-dns &&
               ! -e $D/tsdns.json && ! -L $D/tsdns.json && $features == *" ipv6 "* ]]; then
             echo UCG_IPV6_DNS=1
+        fi
+        if has_ag && [[ $features == *" wg-dns "* && ! -e $D/site-dns && ! -L $D/site-dns &&
+                ! -e $D/tsdns.json && ! -L $D/tsdns.json && ! -e $D/scope ]]; then
+            echo UCG_WG_DNS=1
+            if [[ -s $D/wg-dns.json && ! -L $D/wg-dns.json ]]; then echo UCG_WG_DNS_SAVED=1; fi
         fi
         if [[ -f $C/ui/install.sh ]]; then
             printf 'UCG_CAN_ADD=1\n'
@@ -901,7 +907,8 @@ ipv6_test() (
 # DNS changes share the store lock. Never let a change to the LAN selection
 # leave a broader IPv6 scope behind after a crash or a failed service start.
 dns_incomplete() {
-    [[ -e $D/ipv6-pending || -L $D/ipv6-pending || -e $D/dns-previous || -L $D/dns-previous ||
+    [[ -e $D/wg-dns-pending || -L $D/wg-dns-pending ||
+       -e $D/ipv6-pending || -L $D/ipv6-pending || -e $D/dns-previous || -L $D/dns-previous ||
        -e $D/dns-accepted || -L $D/dns-accepted ]]
 }
 dns_stop_for_recovery() {
@@ -918,6 +925,20 @@ dns_recover_change() {
     verify_files lan.py
     [[ ! -L $D/dns-previous && ! -L $D/dns-accepted && ! -L $D/lan.json ]] ||
         die 'Invalid DNS change record'
+    if [[ -e $D/wg-dns-pending || -L $D/wg-dns-pending ]]; then
+        [[ ! -e $D/dns-accepted && ! -e $D/dns-previous && ! -e $D/ipv6-pending &&
+           ! -L $D/wg-dns-pending ]] || die 'Check the interrupted DNS changes before recovery'
+        dns_stop_for_recovery "$LAN" "$restart"
+        clear_rules
+        dns_stop_for_recovery "$AG" "$restart"
+        multi_dns wg-dns-settings recover
+        if [[ $restart != boot ]]; then
+            systemctl start "$AG"
+            if [[ -f $D/lan.json ]]; then systemctl start "$LAN"; wait_rules >/dev/null; fi
+        fi
+        log 'Previous WireGuard DNS selection restored'
+        return
+    fi
     if [[ -f $D/dns-accepted ]]; then
         # Both stacks already passed. Complete an interrupted journal commit.
         if [[ -e $D/ipv6-pending ]]; then multi_dns ipv6-settings commit; fi
@@ -965,6 +986,108 @@ ipv6_abort() {
         exit 0
     fi
     exit 1
+}
+wg_dns_abort() {
+    trap - EXIT INT TERM HUP
+    set -e
+    if dns_incomplete; then
+        dns_recover_change yes
+    else
+        systemctl start "$AG"
+        if [[ -f $D/lan.json ]]; then systemctl start "$LAN"; wait_rules; fi
+    fi
+    exit 1
+}
+wg_dns_manage() {
+    local action=$1 plan added i
+    shift
+    boot_base >/dev/null
+    verify_files lan.py
+    [[ ! -e $D/pending && ! -L $D/pending && ! -e $D/scope && ! -L $D/scope &&
+       ! -e $D/site-dns && ! -L $D/site-dns && ! -e $D/tsdns.json && ! -L $D/tsdns.json &&
+       ! -L $D/lan.json && ! -L $D/wg-dns.json ]] || die 'Check active DNS settings before configuring WireGuard'
+    if [[ $action == wg-dns-info ]]; then
+        multi_dns wg-dns-info "$@"
+        return
+    fi
+    check_units
+    verify_release "$C"
+    check_addresses "$D"
+    systemctl is-active --quiet "$AG" || die 'Start AdGuard before changing WireGuard DNS'
+    if [[ $action == wg-dns-set ]]; then
+        plan=$(multi_dns wg-dns-plan "$@")
+        added=$(multi_dns wg-dns-added "$plan")
+    else
+        # Internal LAN pause/resume only, never reachable by a server ID.
+        plan=$(multi_dns wg-dns-transition "$action")
+        [[ -n $plan ]] || return 0
+        added=''
+    fi
+    multi_dns wg-dns-settings check "$plan"
+    if [[ -n $added ]]; then multi_dns verify; fi
+    # Keep guards installed until the old resolver stops. The journal binds
+    # the source list and its exact previous bytes across any interruption.
+    exec 7>/run/ucgf-wg-dns.lock
+    flock -n 7 || die 'Another WireGuard DNS change is in progress'
+    trap 'wg_dns_abort' EXIT
+    trap 'exit 1' INT TERM HUP
+    if [[ -f $D/lan.json ]]; then systemctl stop "$LAN"; clear_rules; fi
+    systemctl stop "$AG"
+    multi_dns wg-dns-clear
+    multi_dns wg-dns-settings stage "$plan"
+    "$C/AdGuardHome" --check-config -c "$D/agh/AdGuardHome.yaml" -w "$D/agh" >/dev/null 2>&1 ||
+        die 'AdGuard did not accept the WireGuard settings'
+    systemctl start "$AG"
+    if [[ -f $D/lan.json ]]; then systemctl start "$LAN"; fi
+    check_local_dns
+    if [[ -n $added ]]; then
+        for i in {1..12}; do
+            if multi_dns wg-dns-verify "$added" 2>/dev/null; then break; fi
+            sleep 1
+        done
+        multi_dns wg-dns-verify "$added"
+    fi
+    multi_dns wg-dns-settings commit
+    trap - EXIT INT TERM HUP
+    multi_dns save-config || log 'Check the AdGuard recovery snapshot'
+    log 'WireGuard DNS selection saved.'
+}
+wg_dns_startup() {
+    local rc=0
+    verify_files lan.py
+    if [[ -e $D/wg-dns-pending || -L $D/wg-dns-pending ]]; then
+        flock -n -E 73 /run/ucgf-wg-dns.lock true || rc=$?
+        [[ $rc == 73 ]] || die 'Waiting for WireGuard DNS recovery'
+    fi
+    if [[ ! -f $D/lan.json ]] || ! multi_dns wg-dns-guard; then
+        # The previous kernel's INPUT rules do not survive a reboot. If
+        # protection is unavailable, withdraw VPN clients before binding.
+        local plan
+        plan=$(multi_dns wg-dns-transition pause)
+        if [[ -z $plan ]]; then
+            # A paused record must still agree with the managed allowlist.
+            if [[ -e $D/wg-dns.json ]]; then multi_dns wg-dns-settings verify; fi
+            return 0
+        fi
+        [[ ! -e $D/wg-dns-pending && ! -e $D/pending ]] || die 'Check WireGuard DNS protection'
+        multi_dns wg-dns-settings check "$plan"
+        # During startup AdGuard is stopped. Keep the saved identities for
+        # retry, but a missing conntrack tool must not strand the local DNS.
+        multi_dns wg-dns-clear || log 'Retry WireGuard DNS cleanup on the next start.'
+        multi_dns wg-dns-settings stage "$plan"
+        if ! "$C/AdGuardHome" --check-config -c "$D/agh/AdGuardHome.yaml" -w "$D/agh" >/dev/null 2>&1; then
+            multi_dns wg-dns-settings rollback
+            die 'Could not verify local DNS settings'
+        fi
+        multi_dns wg-dns-settings commit
+        log 'WireGuard DNS paused. Review the VPN in AdGuard Home.'
+    fi
+}
+wg_dns_stopped() {
+    [[ -e $D/wg-dns.json || -L $D/wg-dns.json ]] || return 0
+    ! systemctl is-active --quiet "$AG" || die 'Stop AdGuard before removing WireGuard protection'
+    verify_files lan.py
+    multi_dns wg-dns-clear
 }
 ipv6_revision() {
     { readlink "$C"; sha256sum "$D/lan.json" "$D/agh/AdGuardHome.yaml" "$D/ports.conf"
@@ -1246,7 +1369,10 @@ lan_on() {
         printf 'UCG_DNS_REVISION=%s\n' "$active"
     fi
     trap - EXIT INT TERM HUP
-    if [[ -z $resume ]]; then rm -f -- "$D/lan-paused.json"; fi
+    if [[ -z $resume ]]; then
+        rm -f -- "$D/lan-paused.json"
+        if [[ -s $D/wg-dns.json ]]; then wg_dns_manage resume; fi
+    fi
     log 'DNS on port 53 active. DHCP and UniFi outbound rules are unchanged.'
     # The IPv4 route has already passed. Keep it even if IPv6 is unsupported.
     trap 'ipv6_abort initial' EXIT
@@ -1336,7 +1462,9 @@ finish_dns_resume() {
     check_dns_origin "$2"
     check_dns_revision "$D/lan.json" "$3"
     case $1 in
-        keep) rm -f -- "$D/lan-paused.json" ;;
+        keep)
+            if [[ -s $D/wg-dns.json ]]; then wg_dns_manage resume; fi
+            rm -f -- "$D/lan-paused.json" ;;
         cancel)
             if [[ -e $D/lan6.json || -s $D/ipv6-deferred ]]; then ipv6_manage disable; fi
             dns_off discard ;;
@@ -1575,6 +1703,9 @@ startup_check() {
         adguard)
             has_ag || die 'AdGuard is not selected'
             verify_files AdGuardHome adguard.service
+            if [[ -e $D/wg-dns.json || -L $D/wg-dns.json || -e $D/wg-dns-pending || -L $D/wg-dns-pending ]]; then
+                wg_dns_startup
+            fi
             if [[ -e $D/lan6.json || -L $D/lan6.json || -e $D/ipv6-pending || -L $D/ipv6-pending ]]; then
                 ipv6_startup
             fi
@@ -2155,6 +2286,10 @@ restore_previous() {
             ! grep -Fq '    ipv6-info|ipv6-apply)' "$D/$prev/manage"; then
         die 'Remove DNS rules from port 53 before rolling back to a manager without IPv6 support.'
     fi
+    if [[ -e $D/wg-dns.json || -L $D/wg-dns.json ]] &&
+            ! grep -Fq '    wg-dns-info|wg-dns-set)' "$D/$prev/manage"; then
+        die 'Disable WireGuard DNS before rolling back to a manager without this option.'
+    fi
     restart=$(rollback_restarts "$backup" "$prev" "$failed")
     if [[ $failed != "$prev" ]] && has_ag && previous_panel_rejected "$D/$prev"; then
         [[ $backup == "$D/pending" ]] ||
@@ -2377,7 +2512,7 @@ check_local() {
 addition_paths() {
     case "$1" in
         adguard)
-            NEW_FILES=(agh ports.conf extra-lans allowed-dns lan-paused.json lan6.json ipv6-changed ipv6-deferred address panel.conf tls adguard.service adguard-memory.sha256 filter-recovery)
+            NEW_FILES=(agh ports.conf extra-lans allowed-dns wg-dns.json lan-paused.json lan6.json ipv6-changed ipv6-deferred address panel.conf tls adguard.service adguard-memory.sha256 filter-recovery)
             NEW_UNITS=("$WEB.socket" "$WEB.service" "$LAN" "$AG") ;;
         netbird)
             NEW_FILES=(apps/netbird.json nb)
@@ -2910,7 +3045,7 @@ finish_removal() {
         fi
     done
     # The new release intentionally omits the removed app and its rule tools.
-    if [[ $app == adguard && $(readlink "$C") == "$old" ]]; then ipv6_stopped purge; fi
+    if [[ $app == adguard && $(readlink "$C") == "$old" ]]; then wg_dns_stopped; ipv6_stopped purge; fi
     link_release "$rel"
     if ! updates_needed && owned "$UNITS/$UPD"; then systemctl --quiet disable --now "$UPD"; fi
     systemctl daemon-reload
@@ -3016,7 +3151,7 @@ uninstall() {
         dns_off
     fi
     remove_units
-    if has_ag; then ipv6_stopped "$1"; fi
+    if has_ag; then wg_dns_stopped; ipv6_stopped "$1"; fi
     remove_menu_link
     if [[ $1 == purge ]]; then
         rm -r -- "$D"
@@ -3036,14 +3171,14 @@ case "${1:-}" in
             if [[ ${1:-} == rollback ]]; then update_scope "$D"; fi
             if [[ ${1:-} == repair ]]; then update_scope "$D/pending"; fi
             case "${1:-}" in
-                status|rollback|repair|lan-*|dns-*|ipv6-*|edit-dns|watch|clear|panel-set|check-lan)
+                status|rollback|repair|lan-*|dns-*|ipv6-*|wg-dns-*|edit-dns|watch|clear|panel-set|check-lan)
                     if has_ag; then read_ports "$D/ports.conf"; fi ;;
             esac
         fi ;;
 esac
 case "${1:-}" in
     login|ts-enroll|routes|ts-options|ts-info|ts-check|ts-pause|ts-resume|ts-policy) has_ts || die 'Tailscale is not installed' ;;
-    dns-on|dns-off|lan-on|lan-finish|lan-preview|watch|clear|edit-dns|panel-set|ipv6-info|ipv6-test|ipv6-apply|check-lan)
+    dns-on|dns-off|lan-on|lan-finish|lan-preview|watch|clear|edit-dns|panel-set|ipv6-info|ipv6-test|ipv6-apply|wg-dns-info|wg-dns-set|check-lan)
         has_ag || die 'AdGuard is not installed'
         APPS=adguard; parse_apps ;;
 esac
@@ -3152,6 +3287,7 @@ case "${1:-}" in
     ts-policy)
         C=${0%/*}; SOCK=${RUNTIME_DIRECTORY:-/run/ucg-fiber}/ts.sock
         ts_policy ;;
+    wg-dns-info|wg-dns-set) lock "$1"; wg_dns_manage "$@" ;;
     ipv6-info|ipv6-apply) lock "$1"; ipv6_manage "$@" ;;
     ipv6-test) lock; ipv6_test ;;
     edit-dns) lock; edit_dns "${@:2}" ;;
@@ -3247,6 +3383,7 @@ case "${1:-}" in
     dns-on) lock; platform; lan_on "$2=$3" ;;
     dns-off)
         lock
+        if [[ -s $D/wg-dns.json ]]; then wg_dns_manage pause; fi
         if [[ -e $D/lan6.json || -s $D/ipv6-deferred ]]; then ipv6_manage disable; fi
         dns_off ;;
     watch) watch ;;

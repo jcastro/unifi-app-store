@@ -857,7 +857,7 @@ def adguard_settings(facts,host,*,profile=None,registry=REGISTRY,ssh=None):
         if a not in panel_access.available(facts):
             raise ValueError('No unique management LAN for the dashboard.')
         if a in choices and len(eligible)<=16:
-            note('Choose networks for DNS filtering.',tone='accent')
+            note('Choose local networks for DNS filtering.',tone='accent')
             labels=[dns_label(facts,str(net),str(net.network)) for net in choices]
             picked=dns_picker(labels,[net.network for net in choices],ssh=ssh)
             if picked is None:return None
@@ -1152,6 +1152,7 @@ def enable_dns(ssh,host,scopes,before,doctor):
         print('Test each additional network from a device connected to it.')
     show_dhcp(ssh,scopes)
     if getattr(after,'ipv6_dns',False):ipv6_summary(ssh)
+    if getattr(after,'wg_dns',False) is True:wireguard_menu(ssh,installing=True)
 
 
 def yn(prompt,default=False):
@@ -3035,6 +3036,131 @@ def ipv6_menu(ssh):
         return note('Could not verify IPv6. Check Status and diagnostics before retrying.',tone='gold')
 
 
+def wireguard_info(ssh):
+    """Validate the manager's read-only snapshot before presenting any changes."""
+    raw=sp.check_output(ucg.transport(ssh,[ucg.REMOTE,'wg-dns-info']),stderr=sp.PIPE,timeout=30)
+    if len(raw)>32768:raise ValueError()
+    report=json.loads(raw)
+    token,rows,enabled=report['revision'],report['servers'],report['enabled']
+    if (not re.fullmatch('[a-f0-9]{64}',token) or type(enabled) is not bool
+            or not isinstance(rows,list) or len(rows)>64):
+        raise ValueError()
+    seen=set()
+    for row in rows:
+        key=row['id']
+        if (not re.fullmatch('[a-f0-9]{64}',key) or key in seen
+                or not re.fullmatch(r'wg[A-Za-z0-9_.-]{1,13}',row['dev'])
+                or str(ucg.lan(row['addr']))!=row['addr']
+                or any(type(row[k]) is not bool for k in ('selected','available','active'))
+                or row['active'] and not (enabled and row['selected'] and row['available'])
+                or not isinstance(row['reason'],str) or len(row['reason'])>256 or not row['reason'].isprintable()):
+            raise ValueError()
+        seen.add(key)
+    return token,rows,enabled
+
+
+def wireguard_menu(ssh,*,installing=False):
+    """One explicit server at a time. Never infer consent from the LAN selection."""
+    applying=False
+    try:
+        if selector.frame and not installing:
+            pair('  AdGuard Home','WireGuard DNS')
+            print(ink('  Checking WireGuard servers…','muted'),flush=True)
+        token,rows,enabled=wireguard_info(ssh)
+        choices=rows
+        if installing:
+            choices=[r for r in rows if r['available'] and not r['selected']]
+            if not enabled or not choices:return
+        next_page()
+        if not choices:
+            heading('AdGuard Home','WireGuard DNS')
+            if not enabled:return note('Enable DNS for configured networks first.',tone='gold')
+            return note('No eligible WireGuard server. Create a VPN server in UniFi Network, then reopen this menu.')
+        def state(r):
+            if r['active']:return 'On'
+            if r['selected']:return 'Waiting' if enabled else 'Paused'
+            return 'Off' if enabled and r['available'] else 'Unavailable'
+        if len(choices)>1:
+            labels=[f"{r['dev']} · {state(r)} · {r['addr']}" for r in choices]
+            i=choice('WireGuard DNS · Optional' if installing else 'WireGuard DNS',
+                     labels+['Back'],default=len(labels)+1 if installing else 1)
+            if i>len(labels):
+                if not installing:resume_menu()
+                return
+            row=choices[i-1]
+        else:row=choices[0]
+        addr=ucg.lan(row['addr'])
+        adding=not row['selected']
+        if adding and not (enabled and row['available']):
+            next_page()
+            heading('WireGuard DNS',row['dev'])
+            if not enabled:return note('Enable DNS for configured networks first.',tone='gold')
+            return note(row['reason'] or 'Check the VPN server and DNS policy in UniFi.',tone='gold')
+        def review(page):
+            next_page()
+            compact=selector.viewport()[1]<13 or width()<46
+            if compact:
+                note('WireGuard DNS · '+state(row),tone='accent')
+                note(row['dev'])
+                note(str(addr.network) if adding else 'DNS '+str(addr.ip))
+                note(selector.fit(row['reason'],width()-2) if row['reason'] else 'All clients · DNS only')
+                note('AdGuard may restart.',tone='gold')
+                return
+            heading('AdGuard Home','WireGuard DNS')
+            detail('VPN server',row['dev']+' · '+str(addr.network))
+            detail('Filtering',state(row))
+            if row['reason']:note(row['reason'],tone='gold')
+            if adding:
+                note('Filter DNS for clients that use the VPN server address.')
+            else:
+                note('Remove this server from AdGuard DNS filtering.')
+            detail('Client DNS',str(addr.ip),'accent')
+            note('VPN profiles and dashboard access stay unchanged.',tone='muted')
+            note('AdGuard may restart briefly.',tone='gold')
+        if not actions('Enable' if adding else 'Disable','Skip' if installing else 'Cancel',
+                       safe_default=True,review=review):
+            if not installing:resume_menu()
+            return
+        # Keep even disconnected servers. Changing a single ID must not drop
+        # another saved selection when its tunnel is absent from the kernel.
+        selected=[r['id'] for r in rows if r['selected']]
+        if adding:selected.append(row['id'])
+        else:selected.remove(row['id'])
+        applying=True
+        next_page()
+        heading('AdGuard Home','WireGuard DNS')
+        print(ink('  Applying changes…','muted'),flush=True)
+        ucg.execute(ssh,'wg-dns-set',(token,*selected))
+        _,updated,_=wireguard_info(ssh)
+        if {r['id'] for r in updated if r['selected']}!=set(selected):raise ValueError()
+        next_page()
+        if not adding:
+            note('DNS filtering removed for this VPN server.',tone='green')
+        else:
+            saved=next(r for r in updated if r['id']==row['id'])
+            if saved['addr']!=row['addr'] or saved['dev']!=row['dev']:raise ValueError()
+            if saved['active']:
+                note('WireGuard DNS active.',tone='green')
+                if selector.viewport()[1]<13 or width()<46:
+                    note('Set client DNS to')
+                    note(str(addr.ip),tone='accent')
+                    note('Route it via WireGuard.')
+                    note('Reconnect and test.')
+                else:
+                    detail('Client DNS',str(addr.ip),'accent')
+                    note('Set this as the only DNS in each client profile and route it through the tunnel.')
+                    note('Reconnect and check the VPN address in the AdGuard query log.',tone='muted')
+            else:
+                note('Server saved. Filtering is not active yet.',tone='gold')
+                if saved['reason']:note(saved['reason'])
+    except (OSError,ValueError,TypeError,KeyError,sp.SubprocessError,RecursionError) as exc:
+        if isinstance(exc,sp.CalledProcessError) and exc.returncode==255:raise
+        message='Could not verify WireGuard DNS. Reopen AdGuard Home → WireGuard DNS.'
+        if isinstance(exc,sp.CalledProcessError):message=str(app_command_error(exc.stderr,message))
+        note(message,tone='gold')
+    if installing and applying:actions('Continue',None)
+
+
 def adguard_actions(facts,can_activate):
     items=[]
     if facts.panel_access or facts.panel_read_only:
@@ -3046,6 +3172,8 @@ def adguard_actions(facts,can_activate):
             items.append(('Change DNS networks','edit-dns',''))
         elif can_activate:
             items.append(('Enable DNS for configured networks','activate',''))
+        if getattr(facts,'wg_dns',False) is True and not facts.legacy_filter:
+            items.append(('WireGuard DNS','wg-dns',''))
         if getattr(facts,'ipv6_dns',False) and not facts.legacy_filter:
             items.append(('IPv6 DNS','ipv6',''))
         if getattr(facts,'dns_rules',True) and (not can_activate or getattr(facts,'edit_dns',False)):
@@ -3241,7 +3369,7 @@ def maintenance_choice(facts,offline,can_activate,*,terminal=None):
                       facts.movistar_mode,'Configured · starts automatically after a reboot.'))
         sections={}
         groups={'netbird-clear':'Removal','netbird-info':'Connection','netbird-link':'Connection','stopliga-clear':'Removal','movistar-clear':'Removal','dashboard':'Dashboard','panel-access':'Dashboard','edit-dns':'DNS filtering',
-                'ipv6':'DNS filtering','activate':'DNS filtering','dns-off':'DNS filtering','ts-info':'Connection',
+                'wg-dns':'DNS filtering','ipv6':'DNS filtering','activate':'DNS filtering','dns-off':'DNS filtering','ts-info':'Connection',
                 'ts':'Connection','app-update':'Updates','remove-app':'Removal',
                 'purge':'Removal','uninstall':'Removal'}
         for i,(_,code,_) in enumerate(items,1):
@@ -3294,6 +3422,8 @@ def local_dns_action(act,run,facts,dns_setup):
             return dns_setup()
         heading('Restore UniFi DNS for local devices?',danger=True)
         note('Check that UniFi can resolve DNS before continuing.',tone='gold')
+        if getattr(facts,'wg_dns_saved',False) is True:
+            note('WireGuard DNS will also pause. Saved servers are kept.')
         if not actions('Remove',danger=True):return
         run('dns-off')
         ensure_link(facts,run('doctor'))
@@ -3771,6 +3901,7 @@ def maintenance(ssh,run,facts,host,offline=False,dns_setup=None,*,terminal=None)
         LocalStep(service,service.settings(json.loads(data))).show()
         return
     if act=='panel-access':return change_panel(ssh,facts)
+    if act=='wg-dns':return wireguard_menu(ssh)
     if act in ('activate','edit-dns','dns-off'):
         return local_dns_action(act,run,facts,dns_setup)
     if act=='automatic':

@@ -483,6 +483,7 @@ python3(){
         source=(ucg.GATEWAY/'manage').read_text()
         script,separator,_=source.partition('\ncase "${1:-}" in\n    trial|exercise|')
         self.assertTrue(separator)
+        script=script.replace('/run/ucgf-wg-dns.lock','"$D/wg.lock"')
         script=script.replace('/run/ucgf-ipv6.lock','"$D/test.lock"')
         script=script.replace('/run/ucgf-ipv6-tried','"$D/test.attempt"')
         script+=r'''
@@ -505,6 +506,69 @@ recover_local(){ echo local; }
         self.assertEqual(p.returncode==0,success,p.stdout+p.stderr)
         self.assertNotIn('Unexpected systemctl',p.stderr)
         return p.stdout+p.stderr
+
+    def wg_steps(self,action,success=True):
+        return self.check_script(r'''
+mkdir -p "$C"
+touch "$D/lan.json" "$D/wg-dns.json"
+ln -s /usr/bin/true "$C/AdGuardHome"
+verify_files(){ :; }
+check_units(){ :; }
+verify_release(){ :; }
+check_addresses(){ :; }
+boot_base(){ :; }
+flock(){ [[ $* != *' -E 73 '* ]] || return 73; }
+systemctl(){ echo "$1 ${*: -1}"; }
+clear_rules(){ echo detach; }
+wait_rules(){ :; }
+check_local_dns(){ echo local-check; }
+multi_dns(){
+    echo "$*" >&2
+    case "$1" in
+        wg-dns-plan|wg-dns-transition) echo plan ;;
+        wg-dns-added) echo server ;;
+        wg-dns-guard) [[ ${guards:-ok} == ok ]] ;;
+        wg-dns-clear) [[ ${cleanup:-ok} == ok ]] ;;
+        wg-dns-settings)
+            case "$2" in
+                check) [[ ${acl:-ok} == ok ]] ;;
+                stage) touch "$D/wg-dns-pending" ;;
+                commit|recover|rollback) rm "$D/wg-dns-pending" ;;
+                *) exit 85 ;;
+            esac ;;
+        wg-dns-verify|save-config|verify) : ;;
+        *) exit 86 ;;
+    esac
+}
+'''+action,success)
+
+    def test_wireguard_startup_restricts_clients_even_if_cleanup_is_unavailable(self):
+        log=self.wg_steps('guards=missing; cleanup=failed; wg_dns_startup; test ! -f "$D/wg-dns-pending"')
+        self.assertIn('wg-dns-settings stage plan',log)
+        self.assertIn('wg-dns-settings commit',log)
+        self.assertIn('WireGuard DNS paused',log)
+        self.assertNotIn('wg-dns-settings rollback',log)
+
+    def test_wireguard_startup_never_ignores_unknown_adguard_clients(self):
+        log=self.wg_steps('guards=missing; acl=custom; wg_dns_startup',False)
+        self.assertIn('wg-dns-settings check',log)
+        self.assertNotIn('wg-dns-clear',log)
+        self.assertNotIn('wg-dns-settings stage',log)
+
+    def test_wireguard_transaction_checks_dns_before_commit(self):
+        log=self.wg_steps('wg_dns_manage wg-dns-set revision server; test ! -e "$D/wg-dns-pending"')
+        self.assertIn('wg-dns-verify server',log)
+        self.assertIn('wg-dns-settings commit',log)
+        self.assertNotIn('wg-dns-settings recover',log)
+        self.assertLess(log.index('wg-dns-clear'),log.index('wg-dns-settings stage'))
+        self.assertLess(log.index('wg-dns-verify'),log.index('wg-dns-settings commit'))
+
+    def test_wireguard_transaction_restores_after_a_failed_config_check(self):
+        log=self.wg_steps('ln -sf /usr/bin/false "$C/AdGuardHome"; wg_dns_manage wg-dns-set revision server',False)
+        self.assertIn('wg-dns-settings recover',log)
+        self.assertIn('Previous WireGuard DNS selection restored',log)
+        self.assertNotIn('wg-dns-settings commit',log)
+        self.assertNotIn('save-config',log)
 
     def test_teleport_probe_failure_does_not_disappear_when_lan_https_is_ready(self):
         source=(ucg.GATEWAY/'manage').read_text()

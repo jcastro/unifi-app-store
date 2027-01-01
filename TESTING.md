@@ -14,6 +14,12 @@ Confirm that [Site Manager](https://unifi.ui.com/) shows the gateway online. If 
 
 **[Share your results](https://github.com/jcastro/unifi-app-store/issues/new?template=gateway-test.yml)** even if everything worked or setup stopped at the compatibility check. Reports are public. Omit credentials, login links, IP addresses, device names, screenshots and raw logs.
 
+## WireGuard DNS
+
+Start with two test peers and check native DNS before opting in. Enable one server and query its tunnel address on port 53 over UDP and TCP. Expect `0.0.0.0` for `dns-healthcheck.test` and an ordinary answer for `example.org`. Use a different normal name on each peer to verify the two VPN addresses in the query log. The health check itself is intentionally hidden.
+
+On an isolated network, check that a second server stays unchanged, that direct access to private AdGuard sockets stays blocked and that existing client restrictions remain effective. Verify native DNS during a pause, recovery with the same server identity and removal after a server disappears. Compare the original LAN choices and dashboard permissions.
+
 ## Checking an upgrade
 
 Check the app list, update preference and running services before and after the upgrade. A menu-only update should keep unchanged services running. The local suite also checks interrupted downloads, damaged schedule files, large release notes, altered staged files and older menus.
