@@ -356,6 +356,37 @@ class Selection(WireGuardCase):
 class InputPolicy(WireGuardCase):
     chains = ('INPUT', 'UBIOS_INPUT_JUMP', lan.WG_ZONE)
 
+    def test_external_input_hook_and_geoip_are_rechecked(self):
+        fw = self.fw.filter
+        fw['INPUT'][:0] = [['-j', 'ts-input'], ['-j', 'ALIEN']]
+        fw['ts-input'] = [shlex.split(rule) for rule in (
+            '-s 100.100.0.1/32 -i lo -j ACCEPT',
+            '-s 100.115.92.0/23 ! -i tailscale0 -j RETURN',
+            '-s 100.64.0.0/10 ! -i tailscale0 -j DROP',
+            '-i tailscale0 -j ACCEPT',
+            '-p udp -m udp --dport 41641 -j ACCEPT')]
+        fw['UBIOS_INPUT_JUMP'][:0] = [['-j', 'UBIOS_INPUT_GEOIP_PRECHK'], ['-j','UBIOS_DNS_PBR_JUMP']]
+        fw['UBIOS_INPUT_GEOIP_PRECHK'] = [['-i','eth8','-j','UBIOS_GEOIP']]
+        state = self.start()
+        self.assertEqual(len(self.fw.redirects), 2)
+        for key in ('ts-input','UBIOS_INPUT_GEOIP_PRECHK'):
+            fw[key].append(['-p','udp','-m','udp','--dport','53','-j','DROP'])
+            state = lan.wg_watch([self.row], state, True)
+            self.assertFalse(self.fw.redirects)
+            fw[key].pop()
+            state = lan.wg_watch([self.row], state, True)
+            self.assertEqual(len(self.fw.redirects), 2)
+
+    def test_unverified_pre_hooks_cannot_authorize_dns(self):
+        fw = self.fw.filter
+        fw['INPUT'].insert(0,['-j','private_chain'])
+        for text in ('-j ACCEPT','-j private_chain','-j nested','-i wgsrv+ -j UNKNOWN',
+                     '-p tcp -m tcp --dport 53 -j ACCEPT', '-j DROP'):
+            fw['private_chain'] = [shlex.split(text)]
+            row, = lan.wg_report()['servers']
+            self.assertFalse(row['available'], text)
+            self.assertNotIn('private_chain', row['reason'])
+
     def honeypot(self):
         destination = '10.86.0.17/32'
         self.fw.filter.update({

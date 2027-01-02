@@ -55,9 +55,23 @@ If the supervisor can no longer verify a selected LAN, all selected IPv4 network
 
 If setup reports a DNS deny policy, check the indicated interface, protocol and rule in the gateway firewall. Both port 53 and the configured AdGuard port matter. Leave Device Guard enabled. A restored selection means the previous networks are still in use.
 
+On an Internal LAN, a rule for another network may combine a destination port group with a gateway address group. When the source networks are verifiably disjoint, the DNS redirect excludes the live source group. A native DNS permit is still required. Keep isolation policies enabled.
+
 The gateway menu shows the network, interface, firewall zone and DHCP name when available. Networks named **Device Guard** start unchecked during setup. A name never grants access. The editor keeps your selections and hides unused networks that UniFi no longer lists.
 
 Keep the selection unchanged to [check DHCP](installation.md#check-dns-before-changing-dhcp) without applying changes. Manage [Tailscale DNS](tailscale.md#dns) separately.
+
+The IPv6 check also inspects TOR and Tailscale input rules before the UniFi zone. Supported TOR blocks and exceptions match IP addresses. Tailscale permits must miss both DNS ports on the selected LAN. The built-in mDNS permit requires a subsequent unconditional permit with only logging in between.
+
+### Domain-based routing
+
+UniFi learns destination IPs from replies through its native DNS service. AdGuard's independent upstreams bypass that step. A successful lookup or working VPN does not prove a domain used the intended route. The gateway wizard warns when it recognizes UniFi domain route sets. It cannot infer affected clients from those names or detect every firmware layout.
+
+1. In **Change DNS networks**, uncheck the LANs that depend on domain routes. If every selected LAN needs them, choose **Remove DNS rules from port 53** instead. This pauses filtering and keeps the dashboard. Other LANs can stay filtered when at least one remains selected.
+2. On affected clients, use native gateway DNS for both address families. Check for custom encrypted resolvers. Reconnect and clear cached answers, then check a fresh lookup and the actual VPN egress on a device covered by the policy.
+3. For a mixed LAN, separate the clients that need native DNS or use the single-device filtering option during setup. Avoid pointing AdGuard back at the gateway as a workaround. A forwarding loop or cached answer can still break routing.
+
+The store does not edit traffic routes, write their destination sets or change DHCP. Filtering and native domain learning on the same client are not guaranteed.
 
 ### IPv6 DNS on multi-WAN gateways
 
@@ -66,6 +80,8 @@ Under **AdGuard Home → IPv6 DNS**, a busy port means a listener is already usi
 If the menu says **UniFi keeps marked DNS**, requests matching UniFi’s uplink redirects still use UniFi. Other queries to the listed router address can reach AdGuard. Test from a LAN client on each uplink. An active listener alone cannot confirm how that client’s traffic is routed.
 
 ## WireGuard DNS
+
+When another service runs before UniFi's input rules, the store checks its rules and any GeoIP interface restriction. A change that cannot be verified suspends redirection. Keep the firewall enabled and report the displayed rule category without sharing VPN profiles.
 
 Use AdGuard Home on a phone or laptop connected to the built-in UniFi WireGuard server. This is **off by default**, even if you filter every LAN.
 

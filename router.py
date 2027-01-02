@@ -167,6 +167,7 @@ def reenable(facts,run):
         w.resume_menu()
         return
     ucg.execute([],'lan-preview',scopes)
+    w.domain_route_advice([])
     if getattr(facts,'wg_dns_saved',False) is True:
         w.note('Saved WireGuard servers will resume DNS filtering when ready.')
     if w.actions('Enable',safe_default=True):

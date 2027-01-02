@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.8.27](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.27) · 2027-01-02
+
+**AdGuard with UniFi firewall rules and domain routes**
+
+- Keep scoped IPv4 port and address groups on their native path, including changes to group membership. Recognize supported IPv6 TOR, Tailscale and mDNS rules. Thanks to [@micasadomotica](https://github.com/micasadomotica) for [PR #29](https://github.com/jcastro/unifi-app-store/pull/29) and the UDM SE tests.
+- Check WireGuard DNS against early input chains and interface-specific GeoIP rules. If a rule changes and DNS translation is no longer safe, the supervisor withdraws the redirect.
+- Warn about detected UniFi domain routes during setup and in status. Keep affected networks on native DNS so UniFi can learn destination addresses. AdGuard with an independent upstream still cannot populate UniFi's route sets.
+
 ## [1.8.26](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.26) · 2027-01-01
 
 **AdGuard DNS on segmented and dual-WAN networks**

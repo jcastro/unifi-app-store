@@ -836,11 +836,29 @@ def dns_label(facts,addr,source):
     return f"{source} · {devices[0]} · {zone.split('_')[1]}" if zone else source
 
 
+def domain_routes(ssh):
+    """Read only kernel set names on the local gateway. A match is a hint, not a scope."""
+    if ssh!=[]:return False
+    tool=shutil.which('ipset',path='/usr/sbin:/sbin:/usr/bin:/bin')
+    if not tool:return False
+    try:
+        names=sp.check_output([tool,'list','-name'],stdin=sp.DEVNULL,stderr=sp.DEVNULL,timeout=2)
+    except (OSError,sp.SubprocessError):
+        return False
+    return bool(re.search(rb'^UBIOS[46]trafficroute_dn_[0-9]+$',names,re.M))
+
+
+def domain_route_advice(ssh):
+    if domain_routes(ssh):
+        note('UniFi domain routes may miss AdGuard replies. Keep affected LANs on UniFi DNS.',tone='gold')
+
+
 def dns_picker(labels,networks,*,ssh,initial=None):
     """A DHCP name can suggest a default, never grant or revoke access."""
     # Only inspect local hints when running on the gateway (Debug or SSH).
     # The legacy desktop client and preview must not make an extra connection.
     records=read_dhcp(ssh,[str(net) for net in networks if net.prefixlen!=32]) if ssh==[] else {}
+    domain_route_advice(ssh)
     marked=set()
     labels=list(labels)
     for i,net in enumerate(networks):
@@ -1086,6 +1104,9 @@ def show_dhcp(ssh,scopes,*,review=False,app='AdGuard Home'):
     if not scopes or ssh is None:return
     rows=dhcp_advice(ssh,scopes)
     issues=[r for r in rows if r[0]!='ok']
+    pbr=domain_routes(ssh)
+    if pbr:
+        note('Domain routes detected. Check VPN routing before changing DHCP. Keep affected LANs on UniFi DNS.',tone='gold')
     if not issues:
         note('DHCP DNS · All selected networks already use their gateway only.',tone='green')
         return
@@ -1100,10 +1121,11 @@ def show_dhcp(ssh,scopes,*,review=False,app='AdGuard Home'):
             add(f'Verify · {label} · Check for {gateway} only.')
         else:
             old=', '.join(servers) or 'no servers'
-            add(f'Change · {label} · {old} → {gateway} only.')
+            if pbr:add(f'Review · {label} · Current DNS {old}. Filtered gateway {gateway}.')
+            else:add(f'Change · {label} · {old} → {gateway} only.')
     if any(row[0]=='verify' for row in issues):
         add('DHCP settings unconfirmed. Verify DNS on the server for that network.','muted')
-    if any(row[0]=='change' for row in issues):
+    if not pbr and any(row[0]=='change' for row in issues):
         add('After testing · UniFi Network → Settings → Networks → select network → DNS Server.','plain')
     if review and len(lines)>4:
         note(f'DHCP DNS · Check {len(issues)} of {len(rows)} selections after installation.',tone='gold')
@@ -1438,12 +1460,15 @@ def status_summary(output, *, failed=False):
     return sorted(rows,key=lambda row:row[2] not in ('error','gold'))
 
 
-def status_browser(output, *, failed=False):
+def status_browser(output, *, failed=False, ssh=None):
     """Browse the same snapshot at any size. No repeated service checks."""
     if not output.strip():
         heading('Status and diagnostics')
         return note('No diagnostic data received. Try again shortly.',tone='gold')
     summary=status_summary(output,failed=failed)
+    if (not failed and 'ucgf-dns.service active / enabled' in output.splitlines()
+            and any(label=='AdGuard' for label,_,_ in summary) and domain_routes(ssh)):
+        summary.append(('Domain routes','Keep affected LANs on UniFi DNS','gold'))
     details=False
     page=focus=0
     with selector.keyboard() as fd:
@@ -1534,7 +1559,7 @@ def wizard_status(ssh, *, preparing=False):
     position=_position.get()
     if not preparing and position and (position.focus==':status' or position.action=='status'):
         try:
-            ucg.execute(ssh,'status',status_view=status_browser,capture_errors=True)
+            ucg.execute(ssh,'status',status_view=lambda output:status_browser(output,ssh=ssh),capture_errors=True)
         except sp.CalledProcessError as exc:
             if exc.returncode==255:raise
             status_browser((exc.output or b'').decode(errors='replace'),failed=True)

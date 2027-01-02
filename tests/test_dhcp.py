@@ -1,5 +1,5 @@
 """Read-only AdGuard DHCP checks. No live gateway, DHCP packets or client data."""
-from contextlib import redirect_stdout
+from contextlib import nullcontext,redirect_stdout
 import io
 import json
 import os
@@ -32,6 +32,50 @@ def pool(tag=MAIN_TAG,servers='10.30.0.1',opt='option:dns-server'):
             f'dhcp-option=tag:{tag},{opt},{servers}\n')
 
 
+class DomainRouting(unittest.TestCase):
+    def test_only_read_set_names_on_the_local_gateway(self):
+        for line,expected in [(b'UBIOS4trafficroute_dn_2',True),(b'UBIOS6trafficroute_dn_12',True),
+                              (b'UBIOS4trafficroute_ip_1',False),(b'UBIOS4trafficroute_dn_2_extra',False),
+                              (b'UBIOS4trafficroute_dn_',False),(b'XUBIOS4trafficroute_dn_2',False)]:
+            with self.subTest(line=line),patch.object(w.shutil,'which',return_value='/sbin/ipset'), \
+                    patch.object(sp,'check_output',return_value=b'other\n'+line+b'\n') as cmd:
+                self.assertFalse(w.domain_routes(None))
+                self.assertFalse(w.domain_routes(['ssh','example']))
+                cmd.assert_not_called()
+                self.assertEqual(w.domain_routes([]),expected)
+                cmd.assert_called_once_with(['/sbin/ipset','list','-name'],stdin=sp.DEVNULL,
+                                            stderr=sp.DEVNULL,timeout=2)
+
+    def test_optional_probe_cannot_block_setup(self):
+        with patch.object(w.shutil,'which',return_value=None):
+            self.assertFalse(w.domain_routes([]))
+        for err in (OSError(),sp.TimeoutExpired('ipset',2),sp.CalledProcessError(1,'ipset')):
+            with patch.object(w.shutil,'which',return_value='/sbin/ipset'), \
+                    patch.object(sp,'check_output',side_effect=err):
+                self.assertFalse(w.domain_routes([]))
+
+    def test_selection_preserved_and_no_dhcp_switch_advised(self):
+        with patch.object(w,'domain_routes',return_value=True),redirect_stdout(io.StringIO()) as out, \
+                patch.object(w,'read_dhcp',return_value={'10.30.0.0/23':['Office',['10.0.0.1']]}), \
+                patch.object(w.selector,'network_picker',return_value=[0]) as pick:
+            w.dns_picker(['main'],[lan.ip.IPv4Network('10.30.0.0/23')],ssh=[],initial=[0])
+            self.assertEqual(pick.call_args.kwargs,dict(initial=[0]))
+            w.show_dhcp([],[MAIN])
+        text=' '.join(out.getvalue().split())
+        self.assertIn('Keep affected LANs on UniFi DNS',text)
+        self.assertIn('Current DNS 10.0.0.1',text)
+        self.assertNotIn('→ 10.30.0.1 only',text)
+
+    def test_status_advisory_only_when_managed_filtering_active(self):
+        for state,visible in [('active / enabled',True),('inactive / disabled',False)]:
+            output='ucgf-adguard.service active / enabled\nucgf-dns.service '+state
+            with patch.object(w,'domain_routes',return_value=True),patch.object(w,'actions',return_value=False), \
+                    patch.object(w.selector,'keyboard',return_value=nullcontext(None)), \
+                    redirect_stdout(io.StringIO()) as out:
+                w.status_browser(output,ssh=[])
+            self.assertEqual('Domain routes' in out.getvalue(),visible)
+
+
 class DHCP(unittest.TestCase):
     def setUp(self):
         tmp=tempfile.TemporaryDirectory()
@@ -43,6 +87,9 @@ class DHCP(unittest.TestCase):
         self.older.mkdir()
         self.main=self.current/'dhcp.dhcpServers-net_one.conf'
         self.guest=self.current/'dhcp.dhcpServers-net_two.conf'
+        advisory=patch.object(w,'domain_routes',return_value=False)
+        advisory.start()
+        self.addCleanup(advisory.stop)
         p=patch.object(lan,'DHCP_DIRS',(self.current,self.older))
         p.start()
         self.addCleanup(p.stop)

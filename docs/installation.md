@@ -11,7 +11,7 @@ On a UXG Fiber, open the gateway console even when Network runs on a separate se
 Paste the [installer](../install.sh) command on the **gateway** and press **Enter**.
 
 ```sh
-( installer=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 https://raw.githubusercontent.com/jcastro/unifi-app-store/v1.8.26/install.sh) && bash -c "$installer" )
+( installer=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 https://raw.githubusercontent.com/jcastro/unifi-app-store/v1.8.27/install.sh) && bash -c "$installer" )
 ```
 
 If the line ends before `"$installer" )`, press **Ctrl+C** and paste it again.
@@ -70,6 +70,8 @@ Run `unifistore` on the gateway to [reopen the menu](maintenance.md) later.
 Find the URL again under **AdGuard Home → Dashboard URL and sign-in**.
 
 ### Check DNS before changing DHCP
+
+**Routing domains through a VPN?** Leave affected LANs unchecked. AdGuard can resolve a domain without updating UniFi's destination list. [Check domain routes before switching DNS](maintenance.md#domain-based-routing).
 
 Only clients sending DNS to the gateway use this filter. The wizard checks IPv4 DHCP settings and leaves them unchanged.
 

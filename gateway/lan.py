@@ -316,9 +316,67 @@ def direct_dns_grant(rule,proto):
     return fields in (['--dport','53'],['--destination-port','53'])
 
 
-def privilege(chain,proto,entries=None,*,scope=None,sets=None):
+NETWORK_SET=r'UBIOS_policy_src_net_[0-9]{1,8}'
+
+
+def network_members(name,kind,sets):
+    """Only inspect UniFi network definitions. Never log names or addresses."""
+    # Reject large or ambiguous sets using -terse before reading members.
+    # Cache only within this firewall snapshot, never across supervisor ticks.
+    if ('members',name) in sets:return sets['members',name]
+    counts=re.findall(r'^Number of entries: ([1-9][0-9]?)$',sets[name][1],re.M)
+    require(len(counts)==1 and int(counts[0])<=64,'Invalid network set size')
+    data=command('ipset','list',name)
+    header,sep,body=data.partition('\nMembers:\n')
+    members=body.splitlines()
+    require(sep and len(data)<=16384 and len(members)==int(counts[0]) and
+            re.findall(r'^Name: (\S+)$',header,re.M)==[name] and
+            re.findall(r'^Type: (\S+)$',header,re.M)==[kind] and
+            re.findall(r'^Number of entries: (\d+)$',header,re.M)==[str(len(members))],
+            'Invalid network set')
+    sets['members',name]=members
+    return members
+
+
+def other_network(rule,scope,verified,sets):
+    """Recognize the scoped Internal policy emitted by Network 11.2.
+
+    A disjoint snapshot is necessary for coverage, never sufficient for safety.
+    Also exclude the live source selector on the redirect itself.
+    """
+    if (len(rule)!=17 or rule[:3]!=['-m','set','--match-set'] or
+            not re.fullmatch(NETWORK_SET,rule[3]) or rule[4]!='src' or
+            rule[-2:] not in (['-j','DROP'],['-j','ACCEPT'])):
+        return None
+    for i in range(5,len(rule)-2,5):
+        if (rule[i:i+3]!=['-m','set','--match-set'] or rule[i+4]!='dst' or
+                not re.fullmatch(r'UBIOS_fw_group_[0-9]{1,8}',rule[i+3])):
+            return None
+    # Leave ordinary address-only rules to the native group validator.
+    if set_type(rule[8],sets)!='bitmap:port' or set_type(rule[13],sets)!='list:set':return None
+    _,source,original,target,_=scope
+    if original!=target or source.version!=4:return None
+    name=rule[3]
+    if name in verified:return name
+    child=name.replace('UBIOS_','UBIOS4',1)
+    try:
+        if set_type(name,sets)!='list:set':return None
+        names=network_members(name,'list:set',sets)
+        if sorted(names)!=[child,name.replace('UBIOS_','UBIOS6',1)]:return None
+        if set_type(child,sets)!='hash:net':return None
+        nets=network_members(child,'hash:net',sets)
+        if any(source.overlaps(ip.IPv4Network(net)) for net in nets):return None
+    except (OSError,ValueError,sp.SubprocessError,RuntimeError):
+        return None
+    verified.add(name)
+    return name
+
+
+def privilege(chain,proto,entries=None,*,scope=None,sets=None,exclude=None,verified=None):
     # Only a plain permit for DNS qualifies. Never jump ahead of a block.
     if entries is None:entries=rules('filter',chain)
+    if verified is None:verified=set()
+    if exclude is not None and sets is None:sets={}
     permits=[]
     for i,r in enumerate(entries,1):
         if r==['-j','ACCEPT']:
@@ -333,6 +391,12 @@ def privilege(chain,proto,entries=None,*,scope=None,sets=None):
             if '!' not in r and '-p' in r and r[r.index('-p')+1:][:1]==[other]:
                 continue
             raise ValueError(f'Managed rule precedes the UniFi DNS allowance · {chain}')
+        if exclude is not None and chain=='UBIOS_LAN_LOCAL_USER' and scope:
+            name=other_network(r,scope,verified,sets)
+            if name:
+                exclude.add(name)
+                require(len(exclude)<=8,'Too many network exclusions')
+                continue
         if action=='ACCEPT':
             permits.append((i,r))
             continue
@@ -355,11 +419,11 @@ def privilege(chain,proto,entries=None,*,scope=None,sets=None):
     raise ValueError(f'Missing direct DNS allowance · {chain}')
 
 
-def dns_access(row,parsed,port,proto,entries=None,*,sets=None):
+def dns_access(row,parsed,port,proto,entries=None,*,sets=None,exclude=None,verified=None):
     addr,source=parsed
     target=ip.IPv4Address(row['target']) if 'target' in row else addr.ip
     return privilege(row['zone'],proto,entries,scope=(row['dev'],source,addr.ip,target,port),
-                     sets={} if sets is None else sets)
+                     sets={} if sets is None else sets,exclude=exclude,verified=verified)
 
 
 def unreachable_dns_links(entries):
@@ -555,7 +619,7 @@ def plan(args):
                 'A selected network changed interface or zone. Reopen AdGuard Home.')
     return rows
 
-def actions(row,proto,port,parsed=None):
+def actions(row,proto,port,parsed=None,*,exclude=()):
     a,n=parsed if parsed is not None else parse_row(row)
     require(1024<=port<=65535,'Invalid port')
     gw=str(a.ip)
@@ -564,7 +628,8 @@ def actions(row,proto,port,parsed=None):
         return ['-i',row['dev'],'-s',str(n),'-d',destination+'/32','-p',proto,'--dport']
     allow=('filter',row['zone'],base(target)+[str(port),'-m','conntrack','--ctdir','ORIGINAL',
            '--ctorigdst',gw,'--ctorigdstport','53']+['-j','ACCEPT'])
-    redirect=('nat','PREROUTING',base(gw)+['53']+['-j','DNAT','--to-destination',f'{target}:{port}'])
+    guards=[v for name in sorted(exclude) for v in ('-m','set','!','--match-set',name,'src')]
+    redirect=('nat','PREROUTING',base(gw)+['53']+guards+['-j','DNAT','--to-destination',f'{target}:{port}'])
     return allow,redirect
 
 def chain_id(rule):
@@ -709,6 +774,32 @@ def ensure(rule, position=None, state=None):
             ipt(table, '-A', parent, *entry)
     return not (ready and connected)
 
+def guarded_redirects(listing,rows,port):
+    """Recover exact rule variants after a reboot or policy edit, not by index.
+
+    The hook or the child may be all that survived a partial install/removal.
+    Treat the listing only as a hint. Rebuild the full rule from the selected
+    LAN and require its content-derived chain ID and the usual kernel -C checks.
+    """
+    seen=set()
+    bydev={row['dev']:row for row in rows}
+    for line in listing.splitlines():
+        if not (line.startswith('-A ') and 'UCGF_LAN_' in line and '--match-set' in line):
+            continue
+        fields=tokens(line)
+        if '-i' not in fields[:-1] or '-p' not in fields[:-1]:continue
+        row=bydev.get(fields[fields.index('-i')+1])
+        proto=fields[fields.index('-p')+1]
+        names={fields[i+1] for i,t in enumerate(fields[:-1]) if t=='--match-set'}
+        if (not row or proto not in PROTOS or not 1<=len(names)<=8 or
+                not all(re.fullmatch(NETWORK_SET,name) for name in names)):continue
+        pair=actions(row,proto,port,exclude=names)
+        name=chain_id(pair[1])
+        if name in seen or name not in (fields[1],fields[-1]):continue
+        seen.add(name)
+        yield pair,row if proto=='udp' else None
+
+
 def clean(rows,port):
     """Stop forwarding all VLANs first. Inspect each table once per phase."""
     errors=(OSError,ValueError,RuntimeError,sp.TimeoutExpired)
@@ -719,11 +810,17 @@ def clean(rows,port):
         pairs.extend((actions(row,proto,port,addr),row if proto=='udp' else None) for proto in PROTOS)
     empty=set()
     removed=[]
+    guarded={}
     for phase in (detach,retire):
         for table,index,prefix in (('nat',1,'UCGF_LAN_'),('filter',0,'UCGF_ACL_')):
             if table in empty:continue
             try:
-                state=inventory(table)
+                if table=='nat':
+                    listing=ipt(table,'-S')
+                    state=inventory(table,listing=listing)
+                    for pair,udp in guarded_redirects(listing,rows,port):
+                        guarded[chain_id(pair[1])]=(pair,udp)
+                else:state=inventory(table)
                 # With no owned chains or references, neither phase has work.
                 # Re-read both tables next time, even while the app stays down.
                 if not any(name.startswith(prefix) for name in state):
@@ -733,7 +830,7 @@ def clean(rows,port):
                 # A failed inventory must not prevent an exact-match removal.
                 failures.append(str(e))
                 state=None
-            for pair,udp in pairs:
+            for pair,udp in (pairs+list(guarded.values()) if table=='nat' else pairs):
                 try:
                     if phase(pair[index],state) and table=='nat' and udp:
                         removed.append(udp)
@@ -763,15 +860,12 @@ def check_policy(rows,port,apply=False,verify=False,*,previous=None,live=None,at
     parents={'PREROUTING':[]}
     zones={row['zone']:[] for row in rows}
     zones[HOOK]=[]
-    data={'nat':inventory('nat',parents,listing=listings.pop('nat',None)),
+    listing=listings.pop('nat',None)
+    data={'nat':inventory('nat',parents,listing=listing),
           'filter':inventory('filter',zones,listing=listings.pop('filter',None))}
     order=parents['PREROUTING']
     require(not any(OLD_TAG in token for rule in order for token in rule),'Rules from a previous manager remain. Check DNS before continuing.')
     own=[i for i,r in enumerate(order) if len(r)>=4 and r[-2]=='-j' and r[-1].startswith('UCGF_LAN_')]
-    # Build exactly the same actions for validation and application, per pass only.
-    pairs={(r['dev'],p):actions(r,p,port,addr) for r,addr in zip(rows,parsed) for p in PROTOS}
-    allowed={chain_id(redirect) for _,redirect in pairs.values()}
-    require(all(order[i][-1] in allowed for i in own),'DNS rules from another selection remain. Check the sources before continuing.')
     permissions={name:rules('filter',name,lines) for name,lines in zones.items()}
     # Only unconditional jumps matter here. A comment can mention a verdict,
     # and a scoped exception must stay in place for the clients it selects.
@@ -782,30 +876,48 @@ def check_policy(rows,port,apply=False,verify=False,*,previous=None,live=None,at
     require(len(native)==1,'Cannot verify the order of native UniFi rules')
     require(not own or min(own)>native[0],'Native UniFi rules must take priority')
     end=next((i for i,target in jumps if target in ('RETURN','ACCEPT')),None)
-    if end is not None:
-        # New hooks append at the end. Never move them ahead of a native rule.
-        require({order[i][-1] for i in own if i<end}==allowed,
-                'DNS redirect is unreachable. Check the end of the UniFi NAT rules.')
+    sets={}  # Share metadata only within this pass.
     # Validate the entire selection before writing the first redirect. A later
     # network in the same zone may be subject to a different source policy.
-    # Set membership can change without altering either iptables listing.
-    # Share metadata across protocols and LANs, but never across watcher ticks.
-    sets={}
     positions={}
+    pairs={}
+    exclusions={}
     unreachable={name for chain in zones if chain!=HOOK for name in unreachable_dns_links(permissions[chain])}
     for row,addr in zip(rows,parsed):
         dev=row['dev']
         require(zone(dev,permissions[HOOK])==row['zone'],
                 f'The UniFi firewall zone has changed · {dev}')
+        verified=set()  # One source network, one snapshot for both protocols.
         for proto in PROTOS:
-            positions[dev,proto]=dns_access(row,addr,port,proto,permissions[row['zone']],sets=sets)
+            excluded=set()
+            positions[dev,proto]=dns_access(row,addr,port,proto,permissions[row['zone']],
+                                            exclude=excluded,verified=verified,sets=sets)
+            exclusions[dev,proto]=excluded
+            pairs[dev,proto]=actions(row,proto,port,addr,exclude=excluded)
             if unreachable and positions[dev,proto]:
                 require(chain_id(pairs[dev,proto][0]) not in unreachable,
                         f'The {proto.upper()} DNS allowance is unreachable · {dev}')
+    allowed={chain_id(redirect) for _,redirect in pairs.values()}
+    # A UniFi reprovision may remove all our hooks but leave child chains
+    # holding references to obsolete source sets. Request normal exact cleanup
+    # before rebuilding so UniFi can release those sets.
+    if apply and any(name.startswith('UCGF_LAN_') and name not in allowed and
+                     children and not links for name,(_,children,links) in data['nat'].items()):
+        require(all(chain_id(pair[1]) in allowed for pair,_ in guarded_redirects(listing,rows,port)),
+                'Stale DNS network exclusions require cleanup')
+    require(all(order[i][-1] in allowed for i in own),'DNS rules from another selection remain. Check the sources before continuing.')
+    if end is not None:
+        # New hooks append at the end. Never move them ahead of a native rule.
+        require({order[i][-1] for i in own if i<end}==allowed,
+                'DNS redirect is unreachable. Check the end of the UniFi NAT rules.')
     for row,addr in zip(rows,parsed):
         dev,chain=row['dev'],row['zone']
         for proto in PROTOS:
-            pos=positions[dev,proto] if chain in permissions else dns_access(row,addr,port,proto)
+            pos=positions[dev,proto]
+            if chain not in permissions:
+                excluded=set()
+                pos=dns_access(row,addr,port,proto,exclude=excluded)
+                require(excluded==exclusions[dev,proto],'Network exclusions changed during DNS setup')
             allow,nat_rule=pairs[dev,proto]
             if apply:
                 # An insertion or removal shifts the following rule numbers.
@@ -1378,6 +1490,36 @@ def native_nat_conflict(paths,dev,addr,port=None,details=None):
     return False
 
 
+def ipv6_tor_policy(entries):
+    """Port-only DNAT preserves all three address matches, including live edits."""
+    links=rules('filter','TOR',entries)
+    if links!=[['-m','set','--match-set','TOR6','src','-j','TORLOGNDROP']]:return False
+    children=rules('filter','TORLOGNDROP',entries)
+    if len(children) not in (3,4) or children[-1]!=['-j','DROP']:return False
+    for rule,side in zip(children[:2],('src','dst')):
+        name='TOR6_WHITELIST_'+side.upper()
+        if rule!=['-m','set','--match-set',name,side,'-j','RETURN']:return False
+    if len(children)==4:
+        log=children[2]
+        if log[:6]!=['-m','limit','--limit','1/min','-j','NFLOG']:return False
+    return all(set_type(name)=='hash:ip' for name in ('TOR6','TOR6_WHITELIST_SRC','TOR6_WHITELIST_DST'))
+
+
+def ipv6_tailscale_policy(entries,scope):
+    """Require each Tailscale permit to miss both native and translated LAN DNS."""
+    policy=rules('filter','ts-input',entries)
+    if not policy:return False
+    for rule in policy:
+        if rule[-2:]!=['-j','ACCEPT']:return False
+        match=rule[:-2]
+        if not (match==['-i','tailscale0'] or
+                len(match)==4 and match[0]=='-s' and match[2:]==['-i','lo'] or
+                match==['-p','udp','-m','udp','--dport','41641']):return False
+        if not all(dns_match_effect(match,p,scope,permit=True)=='unrelated' for p in PROTOS):
+            return False
+    return True
+
+
 def input_path(entries,*,vpn=False,scope=None):
     # Native pre-hooks retain priority. Inspect VPN exceptions on the same
     # snapshot as the zone and listener guards, without moving any permits.
@@ -1400,10 +1542,14 @@ def input_path(entries,*,vpn=False,scope=None):
                                                else 'ucgf6-[isdp][0-9a-f]{16}',ipv6_label(item))):
                 continue
             if parent=='UBIOS_INPUT_JUMP' and rule==['-j','UBIOS_DNS_PBR_JUMP']:continue
+            if not vpn and scope and parent=='INPUT':
+                if rule==['-j','TOR'] and ipv6_tor_policy(entries):continue
+                if rule==['-j','ts-input'] and ipv6_tailscale_policy(entries,scope):continue
             if vpn:
                 if scope and parent=='UBIOS_INPUT_JUMP' and rule==['-j',WG_HONEYPOT]:
                     wg_honeypot(entries,scope)
                     continue
+                if scope and wg_early_hook(parent,rule,entries,scope):continue
                 if scope and wg_policy_safe(rule,scope):continue
                 raise wg_policy_error(parent,position,rule)
             raise ValueError('Unsupported IPv6 input policy')
@@ -1411,8 +1557,8 @@ def input_path(entries,*,vpn=False,scope=None):
             raise ValueError('Missing UniFi VPN input path' if vpn else 'Missing UniFi IPv6 input path')
 
 
-def ipv6_path(dev,entries):
-    input_path(entries)
+def ipv6_path(dev,entries,scope):
+    input_path(entries,scope=scope)
     hooks=rules('filter',HOOK,entries)
     for rule in hooks:
         require(len(rule)==4 and rule[0]=='-i' and rule[2]=='-j' and
@@ -1424,18 +1570,36 @@ def ipv6_path(dev,entries):
     return zone(dev,hooks)
 
 
+def mdns_before_accept(rules):
+    """The built-in mDNS permit cannot change a subsequent unconditional allow.
+
+    Never infer a port or address from a set name. Any intervening verdict
+    makes the exception unsafe, even if it looks unrelated to mDNS.
+    """
+    mdns=['-p','udp','-m','set','--match-set','UBIOS_mdns_ports_name','src',
+          '-m','set','--match-set','UBIOS_mdns_addresses_name','dst',
+          '-m','set','--match-set','UBIOS_mdns_ports_name','dst','-j','ACCEPT']
+    if not rules or rules[0]!=mdns:return False
+    for rule in rules[1:]:
+        if rule==['-j','ACCEPT']:return True
+        if '-j' not in rule or rule[rule.index('-j')+1:][:1] not in (['LOG'],['NFLOG']):return False
+    return False
+
+
 def ipv6_policy(row,entries,address,port):
     dev,chain=row['dev'],row['zone']
+    addr=ip.IPv6Interface(address)
+    scope=(dev,addr.network,addr.ip,addr.ip,port)
     require(chain!='UBIOS_GUEST_LOCAL_USER' and
-            ipv6_path(dev,entries)==chain,'Unsupported IPv6 zone')
+            ipv6_path(dev,entries,scope)==chain,'Unsupported IPv6 zone')
     # Never install an ACCEPT rule on the translated port. A DNS-only grant
     # on 53 is not enough. Reject custom policies we cannot safely interpret.
-    for rule in rules('filter',chain,entries):
+    policy=rules('filter',chain,entries)
+    for i,rule in enumerate(policy):
         if rule==['-j','ACCEPT']:
             return
+        if rule[-2:]==['-j','ACCEPT'] and mdns_before_accept(policy[i:]):return
         if 'DROP' in rule or 'REJECT' in rule:
-            addr=ip.IPv6Interface(address)
-            scope=(dev,addr.network,addr.ip,addr.ip,port)
             if all(dns_deny_effect(rule,proto,scope) for proto in PROTOS):continue
         require('-j' in rule and rule[rule.index('-j')+1:][:1] in (['LOG'],['NFLOG']),
                 'Unsupported IPv6 policy')
@@ -1659,7 +1823,8 @@ def listener_guards(drops,entries,apply,*,rollback=False,ipv6=False):
 def ipv6_filter(listing):
     # Do not tokenize or retain unrelated forwarding and VPN chains.
     prefixes=('-A INPUT ','-A UBIOS_INPUT_JUMP ','-A '+HOOK+' ',
-              '-A UBIOS_LAN_LOCAL_USER ','-A UBIOS_CUSTOM')
+              '-A UBIOS_LAN_LOCAL_USER ','-A UBIOS_CUSTOM',
+              '-A TOR ','-A TORLOGNDROP ','-A ts-input ')
     return [tokens(line) for line in listing.splitlines() if line.startswith(prefixes)]
 
 
@@ -3516,7 +3681,36 @@ def wg_filter(listing):
     # can change while every parent jump remains identical.
     if '-A '+WG_HONEYPOT+' ' in listing:
         prefixes+=('-A '+WG_HONEYPOT+' ','-A '+WG_DECOY+' ')
-    return [tokens(line) for line in listing.splitlines() if line.startswith(prefixes)]
+    lines=listing.splitlines()
+    result=[tokens(line) for line in lines if line.startswith(prefixes)]
+    children={r[3] for r in result if len(r)==4 and r[1]=='INPUT' and r[2]=='-j'
+              and r[3] not in ('ALIEN','UBIOS_INPUT_JUMP',HOOK)}
+    if '-A UBIOS_INPUT_GEOIP_PRECHK ' in listing:children.add('UBIOS_INPUT_GEOIP_PRECHK')
+    if children:
+        result.extend(tokens(line) for line in lines if line.startswith('-A ') and
+                      line.split(' ',2)[1] in children and not line.startswith(prefixes))
+    return result
+
+
+def wg_early_hook(parent,rule,entries,scope):
+    """Check one pre-hook, including all its rules in the watchdog fingerprint."""
+    if len(rule)!=2 or rule[0]!='-j':return False
+    name=rule[1]
+    if parent=='UBIOS_INPUT_JUMP' and name!='UBIOS_INPUT_GEOIP_PRECHK':return False
+    if not re.fullmatch(r'[A-Za-z0-9_.-]{1,28}',name) or name in ('INPUT',HOOK,WG_ZONE,'UBIOS_INPUT_JUMP'):return False
+    child=rules('filter',name,entries)
+    if not 1<=len(child)<=64:return False
+    for part in child:
+        if part==['-j','RETURN']:continue
+        # Tailscale source exemptions and anti-spoofing rules see unchanged
+        # client addresses and interfaces on either side of DNS translation.
+        if (len(part)==7 and part[0]=='-s' and part[2:6]==['!','-i','tailscale0','-j']
+                and part[-1] in ('RETURN','DROP')):
+            try:ip.IPv4Network(part[1])
+            except ValueError:return False
+            continue
+        if not wg_policy_safe(part,scope):return False
+    return True
 
 
 def wg_firewall():
@@ -3560,6 +3754,9 @@ def wg_policy_error(chain,position,rule):
            else 'Unsupported VPN input policy')
     action=rule[rule.index('-j')+1:][:1] if '-j' in rule else []
     label=action[0] if action and action[0] in ('DROP','REJECT','ACCEPT','RETURN') else 'other'
+    if chain=='INPUT' and len(rule)==2 and rule[0]=='-j' and label=='other':
+        label={'ts-input':'Tailscale','TOR':'TOR'}.get(rule[1],'unverified chain')
+    if action==['UBIOS_INPUT_GEOIP_PRECHK']:label='GeoIP'
     return ValueError(f'{title} · {chain} rule {position} ({label}, {policy_hint(rule)})')
 
 
@@ -4063,7 +4260,7 @@ def main(action,*args):
             for row,addr in zip(proposed,validate(proposed)):
                 chain=row['zone']
                 entries=rules('filter',chain,zones[chain])
-                for proto in PROTOS:dns_access(row,addr,port,proto,entries)
+                for proto in PROTOS:dns_access(row,addr,port,proto,entries,exclude=set())
     elif action=='watch':
         last=''
         previous=None

@@ -11,7 +11,7 @@ Use a gateway that runs UniFi Network or a [UXG Fiber with an external controlle
 **2.** Paste this command and press **Enter**.
 
 ```sh
-( installer=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 https://raw.githubusercontent.com/jcastro/unifi-app-store/v1.8.26/install.sh) && bash -c "$installer" )
+( installer=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 https://raw.githubusercontent.com/jcastro/unifi-app-store/v1.8.27/install.sh) && bash -c "$installer" )
 ```
 
 **3.** Choose an app with **↑ ↓** and **Enter**. Review its settings and select **Continue → Install**.
