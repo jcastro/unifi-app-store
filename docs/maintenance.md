@@ -81,6 +81,8 @@ If the menu says **UniFi keeps marked DNS**, requests matching UniFi’s uplink 
 
 ## WireGuard DNS
 
+With the standard IPv4 TOR source rule, UniFi keeps control of listed addresses. New DNS connections from those addresses do not use the AdGuard redirect. The gateway checks the live source set without copying it. If the menu reports an unsupported TOR policy, keep the protection enabled and report the rule category in [#26](https://github.com/jcastro/unifi-app-store/issues/26).
+
 When another service runs before UniFi's input rules, the store checks its rules and any GeoIP interface restriction. A change that cannot be verified suspends redirection. Keep the firewall enabled and report the displayed rule category without sharing VPN profiles.
 
 Use AdGuard Home on a phone or laptop connected to the built-in UniFi WireGuard server. This is **off by default**, even if you filter every LAN.

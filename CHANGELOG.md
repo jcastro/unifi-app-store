@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.8.28](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.28) · 2027-01-02
+
+**AdGuard DNS on WireGuard servers with UniFi TOR filtering**
+
+- Recognize supported IPv4 TOR source sets before the VPN input policy. New DNS flows from listed sources stay on UniFi's original path. Other peers still need gateway access.
+- Recheck redirects when UniFi changes its TOR rules. Remove only matching store rules during recovery or removal.
+- Isolate WireGuard menu tests from the host's domain routing tools.
+
 ## [1.8.27](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.27) · 2027-01-02
 
 **AdGuard with UniFi firewall rules and domain routes**

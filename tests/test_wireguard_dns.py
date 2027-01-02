@@ -356,6 +356,56 @@ class Selection(WireGuardCase):
 class InputPolicy(WireGuardCase):
     chains = ('INPUT', 'UBIOS_INPUT_JUMP', lan.WG_ZONE)
 
+    def tor_chain(self,name='TOR'):
+        fw=self.fw.filter
+        fw['INPUT'][:0]=[['-j','TOR'],['-j','ALIEN']]
+        fw['TOR']=[['-m','set','--match-set',name,'src','-j','TORLOGNDROP']]
+        fw['TORLOGNDROP']=[['-m','set','--match-set','TOR_WHITELIST_DST','dst','-j','RETURN'],['-j','DROP']]
+        return fw
+
+    def test_tor_sources_never_change_destination(self):
+        fw=self.tor_chain()
+        with patch.object(lan,'set_type',return_value='hash:ip'):
+            state=self.start()
+            for rule in self.fw.redirects:
+                self.assertIn('-m set ! --match-set TOR src',' '.join(rule))
+            self.assertTrue(lan.wg_report()['servers'][0]['active'])
+            fw['TOR'].append(['-j','DROP'])
+            state=lan.wg_watch([self.row],state,True)
+            self.assertFalse(self.fw.redirects)
+            fw['TOR'].pop()
+            lan.wg_watch([self.row],state,True)
+            self.assertEqual(len(self.fw.redirects),2)
+            fw['INPUT'].remove(['-j','TOR'])
+            lan.wg_cleanup([self.row])
+            self.assertFalse(self.fw.redirects)
+            self.assertEqual(fw['TORLOGNDROP'][-1],['-j','DROP'])
+
+    def test_tor_requires_verified_source_and_zone(self):
+        fw=self.tor_chain()
+        for kind in ('','bitmap:port','hash:ip,port'):
+            with patch.object(lan,'set_type',return_value=kind):
+                self.assertFalse(lan.wg_report()['servers'][0]['available'])
+        with patch.object(lan,'set_type',return_value='hash:ip'):
+            for index,value in ((3,'other'),(4,'dst'),(6,'other')):
+                with patch.dict(fw,{'TOR':deepcopy(fw['TOR'])}):
+                    fw['TOR'][0][index]=value
+                    self.assertFalse(lan.wg_report()['servers'][0]['available'])
+            fw[lan.WG_ZONE]=[['-j','DROP']]
+            self.assertFalse(lan.wg_report()['servers'][0]['available'])
+
+    def test_tor_reprovision_replaces_only_exact_redirects(self):
+        state=self.start()
+        fw=self.tor_chain('TOR4')
+        with patch.object(lan,'set_type',return_value='hash:net'):
+            for _ in range(3):state=lan.wg_watch([self.row],state,True)
+            self.assertEqual(len(self.fw.redirects),2)
+            self.assertTrue(all('TOR4' in r for r in self.fw.redirects))
+            fw['INPUT'].remove(['-j','TOR'])
+            for _ in range(3):state=lan.wg_watch([self.row],state,True)
+            self.assertEqual(len(self.fw.redirects),2)
+            self.assertFalse(any('TOR4' in r for r in self.fw.redirects))
+
     def test_external_input_hook_and_geoip_are_rechecked(self):
         fw = self.fw.filter
         fw['INPUT'][:0] = [['-j', 'ts-input'], ['-j', 'ALIEN']]

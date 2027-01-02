@@ -3692,10 +3692,31 @@ def wg_filter(listing):
     return result
 
 
+def wg_tor_set(entries):
+    """Match only the native source-only jump. Listed sources keep native DNS
+    and the original destination even when the child uses a destination exception.
+    Never copy the set contents or infer a permit from a chain name.
+    """
+    if not any(r==['-A','INPUT','-j','TOR'] for r in entries):return ''
+    links=rules('filter','TOR',entries)
+    if len(links)==1:
+        rule=links[0]
+        if (len(rule)==7 and rule[:3]==['-m','set','--match-set']
+                and rule[3] in ('TOR','TOR4') and rule[4:]==['src','-j','TORLOGNDROP']):
+            return rule[3]
+    return ''
+
+
 def wg_early_hook(parent,rule,entries,scope):
     """Check one pre-hook, including all its rules in the watchdog fingerprint."""
     if len(rule)!=2 or rule[0]!='-j':return False
     name=rule[1]
+    if parent=='INPUT' and name=='TOR':
+        source=wg_tor_set(entries)
+        if source:
+            require(set_type(source) in ('hash:ip','hash:net'),
+                    'Unsupported VPN input policy · TOR source set unavailable or unsupported.')
+            return True
     if parent=='UBIOS_INPUT_JUMP' and name!='UBIOS_INPUT_GEOIP_PRECHK':return False
     if not re.fullmatch(r'[A-Za-z0-9_.-]{1,28}',name) or name in ('INPUT',HOOK,WG_ZONE,'UBIOS_INPUT_JUMP'):return False
     child=rules('filter',name,entries)
@@ -3864,7 +3885,7 @@ def wg_ready(row,port,target,firewall,sockets):
         require(label in expected,'A different NAT rule may handle WireGuard DNS.')
 
 
-def wg_rules(row,port,hosts):
+def wg_rules(row,port,hosts,*,exclude=''):
     """Only port 53 addressed to the server itself. Retain the peer's tunnel IP."""
     dev=row['dev']
     addr=wg_address(row['addr'])
@@ -3872,12 +3893,14 @@ def wg_rules(row,port,hosts):
     guards=[]
     redirects=[]
     target=hosts[1]
+    require(exclude in ('','TOR','TOR4'),'Unknown WireGuard source exception')
+    exception=('-m','set','!','--match-set',exclude,'src') if exclude else ()
     require(type(port) is int and 1024<=port<=65535,'Invalid DNS port')
     for proto in PROTOS:
         suffix=hashlib.sha256(f'{dev} {addr} {proto} {target} {port}'.encode()).hexdigest()[:16]
         tag='ucgfw-n'+suffix
         redirects.append(('nat','PREROUTING',tag,'-i',dev,'-s',src,'-d',gw+'/32','-p',proto,
-                          '--dport','53','-m','mark','--mark','0','-m','comment','--comment',tag,'-j','DNAT',
+                          '--dport','53','-m','mark','--mark','0',*exception,'-m','comment','--comment',tag,'-j','DNAT',
                           '--to-destination',f'{target}:{port}'))
         # A VPN subnet allowed by AdGuard must not also gain direct access
         # to any of its private LAN sockets, even while filtering is paused.
@@ -3936,10 +3959,21 @@ def wg_cleanup(rows,*,guards=False):
     if not rows:return
     port,hosts,_=_ag6_base(None)
     failed=False
+    # A native hook can disappear before our rules. Discover the previous
+    # variant from NAT, then delete only exact store-owned matches. Avoid -C
+    # against missing sets on systems that do not have the ipset extension.
+    try:
+        order=[tokens(line) for line in ipt('nat','-S','PREROUTING').splitlines()
+               if 'ucgfw-n' in line and '--match-set' in line]
+    except V6_FAILURES:
+        order=[]
+        failed=True
     for row in rows:
-        for rule in wg_rules(row,port,hosts)[1]:
-            try:wg_delete(rule)
-            except V6_FAILURES:failed=True
+        for name in ('','TOR','TOR4'):
+            for rule in wg_rules(row,port,hosts,exclude=name)[1]:
+                if name and not any(ipv6_label(r)==rule[2] and name in r for r in order):continue
+                try:wg_delete(rule)
+                except V6_FAILURES:failed=True
         try:wg_retire(row,hosts[1],port)
         except V6_FAILURES:failed=True
     if guards and not failed:
@@ -3965,10 +3999,10 @@ def wg_identities():
     return {r['id']:r for r in live}
 
 
-def wg_redirects(row,port,hosts,order,*,apply=False,allow_existing=True,cold=False):
+def wg_redirects(row,port,hosts,order,*,exclude='',apply=False,allow_existing=True,cold=False):
     """Reuse a rule only if its full match is present exactly once."""
     missing=[]
-    for rule in wg_rules(row,port,hosts)[1]:
+    for rule in wg_rules(row,port,hosts,exclude=exclude)[1]:
         matches=[r for r in order if ipv6_label(r)==rule[2]]
         require(not matches or (allow_existing and len(matches)==1 and
                 (wg_listed(rule,matches[0]) or wg_exact(rule))),'Review conflicting WireGuard DNS rules.')
@@ -4020,7 +4054,7 @@ def wg_report():
                     wg_ready(row,port,hosts[1],firewall,sockets)
                     if not selected:
                         wg_sources(json.dumps([*saved,row]).encode())
-                    present=wg_redirects(row,port,hosts,firewall[1],allow_existing=selected)
+                    present=wg_redirects(row,port,hosts,firewall[1],exclude=wg_tor_set(firewall[0]),allow_existing=selected)
                     if paused and selected:item['reason']='Paused. Resume local DNS or reselect this server.'
                     item.update(available=True,active=enabled and selected and active and present)
                 except ValueError as exc:
@@ -4112,7 +4146,7 @@ def wg_watch(rows,previous,healthy):
             wg_ready(row,port,hosts[1],firewall,sockets)
             attaching=True
             cold=not previous or row['id'] not in previous[2]
-            existed=wg_redirects(row,port,hosts,firewall[1],apply=True,cold=cold)
+            existed=wg_redirects(row,port,hosts,firewall[1],exclude=wg_tor_set(firewall[0]),apply=True,cold=cold)
             changed|=not existed
             active.add(row['id'])
         except V6_FAILURES:

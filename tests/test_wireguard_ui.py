@@ -34,6 +34,8 @@ class WireGuardMenu(unittest.TestCase):
         self.out=io.StringIO()
         self.start(redirect_stdout(self.out))
         self.start(w.navigation())
+        # WireGuard fixtures do not supply responses for unrelated ipset reads.
+        self.start(patch.object(w,'domain_routes',return_value=False))
         self.read=self.start(patch.object(w.sp,'check_output'))
         self.write=self.start(patch.object(ucg,'execute'))
 
