@@ -166,6 +166,8 @@ def reenable(facts,run):
     if not scopes:
         w.resume_menu()
         return
+    if any(r.get('native_macs') for r in rows):
+        w.note('DNS exceptions resume only on reselected LANs. Others will be removed.',tone='gold')
     ucg.execute([],'lan-preview',scopes)
     w.domain_route_advice([])
     if getattr(facts,'wg_dns_saved',False) is True:
@@ -277,6 +279,92 @@ def initial_dns_scopes(facts=None,rows=()):
         scopes.insert(0,'--shared-listener')
     return scopes
 
+def nearby_devices(row):
+    """Offer numeric neighbor hints only. These are not trusted identities."""
+    from gateway import lan
+    try:
+        data=sp.check_output(['ip','-j','neigh','show','dev',row['dev']],
+                             timeout=3,stderr=sp.DEVNULL)
+        neighbors=json.loads(data)
+    except (OSError,sp.SubprocessError,ValueError):return {}
+    found={}
+    if not isinstance(neighbors,list):return found
+    for item in neighbors:
+        if not isinstance(item,dict) or item.get('dev',row['dev'])!=row['dev']:continue
+        try:
+            mac=lan.device_mac(item.get('lladdr'))
+            address=ip.ip_address(str(item.get('dst')))
+        except ValueError:continue
+        if address.version!=4 or address not in ip.ip_network(row['src']):continue
+        if address==ip.ip_interface(row['addr']).ip:continue
+        found[mac]=str(address)
+    return found
+
+
+def dns_exceptions():
+    from gateway import lan
+    raw=lan._ag6_read(D/'lan.json')
+    rows=lan._ag6_json(raw)
+    lan.validate(rows)
+    eligible=[r for r in rows if lan.device_lan(r)]
+    if not eligible:
+        w.note('Select a full local network first. Guest and single-device selections are not eligible.')
+        return
+    if len(eligible)>1:
+        labels=[r['src']+' · '+r['dev'] for r in eligible]
+        index=w.choice('DNS exceptions',labels+['Back'])-1
+        if not 0<=index<len(labels):return w.resume_menu()
+        w.next_page()
+    else:index=0
+    row=eligible[index]
+    saved=row['native_macs'].split(',') if 'native_macs' in row else []
+    w.heading('AdGuard Home','DNS EXCEPTIONS')
+    w.detail('Network',row['src'])
+    w.note('These devices use UniFi DNS without AdGuard filtering or rewrites.')
+    labels=['Remove · '+mac for mac in saved]
+    new=len(saved)<16
+    if new:labels.insert(0,'Add a device')
+    else:w.note('Limit reached. Remove an exception to add another device.')
+    option=w.choice('DNS exceptions',labels+['Back'])-1
+    if not 0<=option<len(labels):return w.resume_menu()
+    adding=new and option==0
+    nearby=nearby_devices(row)
+    if adding:
+        w.next_page()
+        choices=sorted(set(nearby)-set(saved))[:32]
+        if choices:
+            options=[nearby[m]+' · '+m for m in choices]+['Enter MAC address','Back']
+            pos=w.choice('Recent devices',options)-1
+            if not 0<=pos<=len(choices):return w.resume_menu()
+        else:pos=0
+        if pos==len(choices):
+            w.note('Use the MAC shown in UniFi for this network. Leave blank to cancel.')
+            value=w.ask('MAC address')
+            if not value:return w.resume_menu()
+            mac=lan.device_mac(value.replace('-',':'))
+        else:mac=choices[pos]
+        if mac in saved:
+            w.note('This device already uses UniFi DNS.')
+            return
+        saved.append(mac)
+    else:mac=saved.pop(option-int(new))
+    w.next_page()
+    w.heading('Use UniFi DNS?' if adding else 'Restore AdGuard filtering?','DNS EXCEPTIONS')
+    w.detail('Network',row['src'])
+    w.detail('Device',mac)
+    if mac in nearby:w.detail('Last known IP',nearby[mac])
+    if adding:
+        w.note('Verify the MAC. A rotating private address needs a new exception.',tone='gold')
+        w.note('New IPv4 and IPv6 queries to this gateway skip filtering. Use a directly connected device.')
+    w.note('DNS may briefly use UniFi on all selected LANs. DHCP and VPN routes stay unchanged.')
+    if not w.actions('Apply' if adding else 'Remove',safe_default=True,danger=not adding):
+        return w.resume_menu()
+    arg='--native-device='+row['dev']+'='+','.join(sorted(saved))
+    ucg.execute([],'edit-dns',(hashlib.sha256(raw).hexdigest(),arg))
+    w.note('DNS exception added.' if adding else 'DNS exception removed.',tone='green')
+    w.note('Reconnect the device and clear cached DNS answers. Check the actual VPN exit if using domain routes.')
+
+
 def edit_dns(*,ipv6=False,facts=None):
     """Only offer networks already authorized by the AdGuard configuration."""
     raw=(D/'lan.json').read_bytes()
@@ -309,6 +397,8 @@ def edit_dns(*,ipv6=False,facts=None):
     w.detail('AdGuard',', '.join(entries[i].split('=')[1] for i in chosen))
     bypass=[v.split('=')[1] for i,v in enumerate(entries) if i not in chosen]
     if bypass:w.detail('UniFi DNS',', '.join(bypass))
+    if any(r.get('native_macs') and r['src'] in bypass for r in rows):
+        w.note('Deselecting a LAN removes its saved DNS exceptions.',tone='gold')
     w.note('Local DNS may briefly use UniFi. Dashboard access and DHCP stay unchanged.',tone='gold')
     if w.actions('Apply',safe_default=True):
         checked=confirmed_dns_scopes(facts,scopes)
@@ -431,6 +521,7 @@ def maintenance(run,facts,host,installed):
     # A downloaded menu still calls the installed manager for DNS changes.
     facts.legacy_dns_pair=facts.legacy_filter and 'check_local_dns()' not in commands
     facts.edit_dns=('edit-dns) lock;' in commands and (D/'lan.json').is_file() and (D/'enabled').is_file())
+    facts.device_menu=dns_exceptions if facts.edit_dns and '--native-device=' in commands and not facts.legacy_filter else None
     del commands
     if facts.edit_dns:
         ipv6=getattr(facts,'ipv6_dns',False) is True and not facts.legacy_filter

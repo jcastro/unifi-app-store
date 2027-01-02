@@ -63,13 +63,22 @@ Keep the selection unchanged to [check DHCP](installation.md#check-dns-before-ch
 
 The IPv6 check also inspects TOR and Tailscale input rules before the UniFi zone. Supported TOR blocks and exceptions match IP addresses. Tailscale permits must miss both DNS ports on the selected LAN. The built-in mDNS permit requires a subsequent unconditional permit with only logging in between.
 
+### DNS exceptions
+
+On the gateway, run `unifistore` and choose **AdGuard Home → DNS exceptions → Add a device**. If prompted, select the filtered LAN first. Pick a recent neighbor or enter the device MAC shown in UniFi. Verify the MAC and choose **Apply**. To undo, choose **Remove** next to its MAC. Clear cached answers or reconnect the client.
+
+- The device uses native UniFi DNS for new queries to the gateway on port 53. It loses AdGuard filtering and rewrites. Other clients keep their existing rules.
+- Up to 16 directly connected devices per fully filtered LAN. Guest zones and single-device filtering are excluded. The neighbor list shows up to 32 recent IPv4 entries. Manual entry works for IPv6-only clients.
+- The gateway must see the actual source MAC. Never select a downstream router, proxy or shared address. Private address rotation requires a new entry. A MAC can be spoofed, so do not use this as an access control.
+- Exceptions follow the same network through DHCP changes and DNS pauses. Deselecting a network removes its exceptions. Remove exceptions before rolling back to a version without this feature.
+
 ### Domain-based routing
 
 UniFi learns destination IPs from replies through its native DNS service. AdGuard's independent upstreams bypass that step. A successful lookup or working VPN does not prove a domain used the intended route. The gateway wizard warns when it recognizes UniFi domain route sets. It cannot infer affected clients from those names or detect every firmware layout.
 
-1. In **Change DNS networks**, uncheck the LANs that depend on domain routes. If every selected LAN needs them, choose **Remove DNS rules from port 53** instead. This pauses filtering and keeps the dashboard. Other LANs can stay filtered when at least one remains selected.
+1. For individual devices, use [DNS exceptions](#dns-exceptions) and keep their LAN selected. For whole networks, in **Change DNS networks**, uncheck the LANs that depend on domain routes. If every selected LAN needs them, choose **Remove DNS rules from port 53** instead. This pauses filtering and keeps the dashboard. Other LANs can stay filtered when at least one remains selected.
 2. On affected clients, use native gateway DNS for both address families. Check for custom encrypted resolvers. Reconnect and clear cached answers, then check a fresh lookup and the actual VPN egress on a device covered by the policy.
-3. For a mixed LAN, separate the clients that need native DNS or use the single-device filtering option during setup. Avoid pointing AdGuard back at the gateway as a workaround. A forwarding loop or cached answer can still break routing.
+3. Avoid pointing AdGuard back at the gateway as a workaround. A forwarding loop or cached answer can still break routing.
 
 The store does not edit traffic routes, write their destination sets or change DHCP. Filtering and native domain learning on the same client are not guaranteed.
 

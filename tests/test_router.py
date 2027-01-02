@@ -25,6 +25,36 @@ class Native(unittest.TestCase):
     def test_guest_cannot_be_primary(self):
         before=facts();before.peer='172.30.0.18'
         self.assertEqual(router.select_admin(before),'10.24.0.1')
+    def test_dns_devices_menu_add_cancel_remove_and_manual_entry(self):
+        mac='02:00:00:00:00:AB'
+        row=dict(dev='br0',addr='10.24.0.1/24',src='10.24.0.0/24',zone='UBIOS_LAN_LOCAL_USER')
+        with tempfile.TemporaryDirectory() as work,patch.object(router,'D',Path(work)), \
+                patch.object(router,'nearby_devices',return_value={mac:'10.24.0.2'}) as near, \
+                patch.object(ucg,'execute') as write:
+            path=Path(work)/'lan.json'
+            path.write_text(json.dumps([row]))
+            digest=hashlib.sha256(path.read_bytes()).hexdigest()
+            with patch('builtins.input',side_effect=['1','1','2']):router.dns_exceptions()
+            write.assert_not_called()
+            with patch('builtins.input',side_effect=['1','1','1']):router.dns_exceptions()
+            write.assert_called_once_with([],'edit-dns',(digest,'--native-device=br0='+mac))
+            write.reset_mock()
+            near.return_value={}
+            with patch('builtins.input',side_effect=['1',mac.lower().replace(':','-'),'1']):router.dns_exceptions()
+            write.assert_called_once_with([],'edit-dns',(digest,'--native-device=br0='+mac))
+            path.write_text(json.dumps([dict(row,native_macs=mac)]))
+            with patch('builtins.input',side_effect=['2','1']):router.dns_exceptions()
+            self.assertEqual(write.call_args.args[2],(hashlib.sha256(path.read_bytes()).hexdigest(),'--native-device=br0='))
+
+    def test_dns_devices_never_offer_other_interfaces_or_invalid_addresses(self):
+        row=dict(dev='br0',addr='10.24.0.1/24',src='10.24.0.0/24')
+        a='02:00:00:00:00:11'
+        b='02:00:00:00:00:12'
+        items=[dict(dst='10.24.0.2',lladdr=a),dict(dst='10.24.0.3',lladdr=b,dev='br5'),
+               dict(dst='10.29.0.2',lladdr=b),dict(dst='10.24.0.1',lladdr=b),dict(dst='bad')]
+        with patch.object(router.sp,'check_output',return_value=json.dumps(items).encode()):
+            self.assertEqual(router.nearby_devices(row),{a:'10.24.0.2'})
+
     def test_network_change_keeps_primary_unchecked(self):
         with tempfile.TemporaryDirectory() as d,patch.object(router,'D',Path(d)),patch.object(ucg,'execute') as cmd:
             base=Path(d)

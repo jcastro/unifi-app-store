@@ -441,8 +441,57 @@ def unreachable_dns_links(entries):
             ended=True
 
 
+def device_mac(value):
+    """Canonical unicast address. Never accept a blank, multicast or wildcard selector."""
+    require(isinstance(value,str) and re.fullmatch(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}',value)
+            and value!='00:00:00:00:00:00' and not int(value[:2],16)&1,
+            'Enter a unicast MAC address such as 02:00:00:00:00:01.')
+    return value.upper()
+
+
+def device_lan(row):
+    return (ipv6_bridge(row['dev']) and row['zone']!='UBIOS_GUEST_LOCAL_USER'
+            and ip.IPv4Interface(row['addr']).network==ip.IPv4Network(row['src']))
+
+
+def device_matches(row):
+    if 'native_macs' not in row:return []
+    macs=row['native_macs'].split(',')
+    require(device_lan(row) and 1<=len(macs)<=16 and
+            macs==sorted({device_mac(m) for m in macs}),'Invalid DNS exceptions for this LAN.')
+    return [arg for m in macs for arg in ('-m','mac','!','--mac-source',m)]
+
+
+def device_plan(arg):
+    rows=_ag6_json(_ag6_read(FILE))
+    validate(rows)
+    dev,sep,values=arg.partition('=')
+    found=[r for r in rows if r['dev']==dev]
+    require(sep and len(found)==1 and device_lan(found[0]),'Choose a fully filtered local network.')
+    if values:found[0]['native_macs']=values
+    else:found[0].pop('native_macs',None)
+    validate_locations(rows,validate(rows),available())
+    return rows
+
+
+def preserve_devices(rows):
+    # Keep exclusions only on the same selected LAN, including after a pause.
+    path=FILE if FILE.exists() else D/'lan-paused.json'
+    raw=_ag6_read(path,optional=True)
+    if not raw or b'"native_macs"' not in raw:return
+    saved=_ag6_json(raw)
+    validate(saved)
+    for row in rows:
+        for old in saved:
+            if old['addr']==row['addr'] and 'native_macs' in old:
+                require(all(row[k]==old[k] for k in ('dev','src','zone')),
+                        'A LAN with DNS exceptions changed. Review the network first.')
+                row['native_macs']=old['native_macs']
+
+
 def parse_row(row):
     fields={'dev','addr','src','zone'}
+    if isinstance(row,dict) and 'native_macs' in row:fields.add('native_macs')
     require(isinstance(row,dict) and set(row) in (fields,fields|{'target'}) and
             all(isinstance(v,str) for v in row.values()),'Invalid LAN record')
     require(re.fullmatch(r'[A-Za-z0-9_.-]{1,15}',row['dev']) and re.fullmatch(ZONES,row['zone']),'Invalid interface or zone')
@@ -455,6 +504,7 @@ def parse_row(row):
     require(n.subnet_of(a.network) and n.prefixlen>=16 and
             not (n.prefixlen==32 and n.network_address in (a.ip,a.network.broadcast_address,a.network.network_address)),
             'Source outside the LAN or too broad')
+    device_matches(row)
     return a,n
 
 def service_hosts(live, *, read=None):
@@ -585,6 +635,8 @@ def validate_locations(rows,parsed,live):
         if error:raise ValueError(f"{error} · {row['dev']}")
 
 def plan(args):
+    if len(args)==1 and args[0].startswith('--native-device='):
+        return device_plan(args[0].partition('=')[2])
     expected=None
     if args and args[0].startswith(CONFIRMED_LINKS):
         expected=args[0][len(CONFIRMED_LINKS):]
@@ -613,6 +665,7 @@ def plan(args):
         require(not allowed or any(n.subnet_of(x) for x in allowed),'Source not allowed by AdGuard')
         r['src']=str(n)
         rows.append(r)
+    preserve_devices(rows)
     validate_locations(rows,validate(rows),present)
     if expected is not None:
         require(expected==','.join(r['dev']+':'+r['zone'] for r in rows),
@@ -629,7 +682,7 @@ def actions(row,proto,port,parsed=None,*,exclude=()):
     allow=('filter',row['zone'],base(target)+[str(port),'-m','conntrack','--ctdir','ORIGINAL',
            '--ctorigdst',gw,'--ctorigdstport','53']+['-j','ACCEPT'])
     guards=[v for name in sorted(exclude) for v in ('-m','set','!','--match-set',name,'src')]
-    redirect=('nat','PREROUTING',base(gw)+['53']+guards+['-j','DNAT','--to-destination',f'{target}:{port}'])
+    redirect=('nat','PREROUTING',base(gw)+['53']+guards+device_matches(row)+['-j','DNAT','--to-destination',f'{target}:{port}'])
     return allow,redirect
 
 def chain_id(rule):
@@ -1606,11 +1659,12 @@ def ipv6_policy(row,entries,address,port):
     raise ValueError('Missing IPv6 DNS permission')
 
 
-def ipv6_rules(records,port):
+def ipv6_rules(records,port,*,rows=()):
     """Emit only exact, tagged rules for the selected gateway and port."""
     require(type(port) is int and 1024<=port<=65535,'Invalid IPv6 listener port')
     guards=[]
     redirects=[]
+    exceptions={r['dev']:device_matches(r) for r in rows if 'native_macs' in r}
     for r in ipv6_validate(records):
         addr=ip.IPv6Interface(r['address'])
         gw,src,dev=str(addr.ip),str(addr.network),r['dev']
@@ -1627,7 +1681,7 @@ def ipv6_rules(records,port):
                 guards.append(('filter','INPUT',tag,*base,str(port),*extra,
                                '-m','comment','--comment',tag,'-j','DROP'))
             tag='ucgf6-n'+suffix
-            redirects.append(('nat','PREROUTING',tag,'-i',dev,'-s',src,*base,'53',
+            redirects.append(('nat','PREROUTING',tag,'-i',dev,'-s',src,*base,'53',*exceptions.get(dev,()),
                               '-m','comment','--comment',tag,'-j','DNAT','--to-destination',
                               f'[{gw}]:{port}'))
     return guards,redirects
@@ -1719,7 +1773,10 @@ def ipv6_retire(record,old_port,*,check=False):
 
 def ipv6_cleanup(records,port,guards=False,*,retry=None):
     """Always detach the redirects first. Remove guards only after AdGuard stops."""
-    drops,targets=ipv6_rules(records,port)
+    raw=_ag6_read(FILE,optional=True)
+    rows=_ag6_json(raw) if raw and b'"native_macs"' in raw else []
+    if rows:validate(rows)
+    drops,targets=ipv6_rules(records,port,rows=rows)
     failures=[]
     for rule in targets:
         try:ipv6_delete(rule)
@@ -1861,7 +1918,7 @@ def ipv6_inventory(rows,records,port,*,reselect=False,preview=False):
                     live=available(manager=Path(__file__).with_name('manage')) if preview else available()
                     locations=lan_inventory(live)
                     entries=ipv6_filter(ip6t('filter','-S'))
-                    targets=ipv6_rules(records,port)[1] if records else []
+                    targets=ipv6_rules(records,port,rows=rows)[1] if records else []
                     nat=ip6t('nat','-S')
                     ipv6_redirects(nat,targets)
                     paths=ipv6_nat_paths(nat)
@@ -1936,7 +1993,7 @@ def ipv6_check(rows,records,port,*,apply,previous=None,live=None,cold=False,repo
                 previous[1]<=now<previous[1]+FULL_CHECK_SECONDS)
     if not cached:
         ipv6_backend()
-        drops,targets=ipv6_rules(records,port)
+        drops,targets=ipv6_rules(records,port,rows=rows)
         original=ipv6_filter(filtering)
         entries=ipv6_guards(drops,original,apply)
     bydev={r['dev']:r for r in rows}
@@ -1974,7 +2031,7 @@ def ipv6_check(rows,records,port,*,apply,previous=None,live=None,cold=False,repo
     if cached and not cold and not failed and previous[0]==key:
         return previous
     if cached:
-        _,targets=ipv6_rules(records,port)
+        _,targets=ipv6_rules(records,port,rows=rows)
         entries=ipv6_filter(filtering)
     existing=ipv6_redirects(nat,targets)
     paths=ipv6_nat_paths(nat)

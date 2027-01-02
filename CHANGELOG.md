@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.8.29](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.29) · 2027-01-02
+
+**AdGuard DNS exceptions for individual devices**
+
+- Open **AdGuard Home → DNS exceptions** on the gateway. Choose a recent device or enter its MAC address. Remove the exception from the same menu.
+- Keep selected devices on native UniFi DNS for domain-based VPN routes. Other clients on the LAN keep AdGuard filtering. The exception applies to both IPv4 and IPv6 where filtering is active.
+- Preserve exceptions across IP changes, restarts and DNS pauses on the same LAN. DHCP, VPN policies and dashboard access stay unchanged.
+
 ## [1.8.28](https://github.com/jcastro/unifi-app-store/releases/tag/v1.8.28) · 2027-01-02
 
 **AdGuard DNS on WireGuard servers with UniFi TOR filtering**

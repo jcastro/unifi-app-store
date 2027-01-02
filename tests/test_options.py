@@ -418,6 +418,52 @@ class DNSChains(unittest.TestCase):
         self.addCleanup(p.stop)
         return row,groups,dict(live=[(row['dev'],row['addr'])])
 
+    def test_dns_devices_preserve_scoped_rules_and_exact_cleanup(self):
+        row,groups,kw=self.scoped_networks()
+        row['native_macs']='02:11:22:33:44:55,0A:11:22:33:44:56'
+        before=self.iptables('nat','-S')
+        lan.check_policy([row],1053,apply=True,**kw)
+        lan.check_policy([row],1053,verify=True,**kw)
+        for hook in self.rules['PREROUTING'][1:]:
+            for r in (hook,self.rules[hook[-1]][0]):
+                self.assertEqual(r.count('--match-set'),2)
+                self.assertEqual(r.count('--mac-source'),2)
+                for mac in row['native_macs'].split(','):
+                    self.assertIn('-m mac ! --mac-source '+mac,' '.join(r))
+        lan.clean([row],1053)
+        self.assertEqual(self.iptables('nat','-S'),before)
+
+    def test_dns_devices_validate_before_writes(self):
+        row,groups,kw=self.scoped_networks()
+        mac='02:11:22:33:44:55'
+        for value in ('','00:00:00:00:00:00','01:11:22:33:44:55','FF:FF:FF:FF:FF:FF',
+                      mac+' -j ACCEPT',mac+','+mac,None,mac+',',
+                      ','.join('02:11:22:33:44:%02X'%i for i in range(17))):
+            with self.subTest(value=value),self.assertRaises(ValueError):
+                lan.validate([dict(row,native_macs=value)])
+        for fields in (dict(src='10.24.0.2/32'),dict(dev='wgsrv1'),dict(zone='UBIOS_GUEST_LOCAL_USER')):
+            with self.assertRaises(ValueError):lan.validate([dict(row,native_macs=mac,**fields)])
+        self.assertFalse(self.ipt.called)
+
+    def test_dns_devices_preserved_on_resume_and_reverted_after_interruption(self):
+        row,groups,kw=self.scoped_networks()
+        with TemporaryDirectory() as work,patch.object(lan,'D',Path(work)),patch.object(lan,'FILE',Path(work)/'lan.json'),patch.object(lan,'available',return_value=kw['live']):
+            saved=dict(row,native_macs='02:11:22:33:44:55')
+            paused=Path(work)/'lan-paused.json'
+            paused.write_text(json.dumps([saved]))
+            retained=dict(row)
+            lan.preserve_devices([retained])
+            self.assertEqual(retained,saved)
+            with self.assertRaises(ValueError):lan.preserve_devices([dict(row,dev='br5')])
+            paused.rename(lan.FILE)
+            lan.dns_journal('begin')
+            updated=lan.plan(['--native-device=br0='])
+            self.assertEqual(updated,[row])
+            lan.FILE.write_text(json.dumps(updated))
+            lan.dns_journal('restore')
+            self.assertEqual(json.loads(lan.FILE.read_text()),[saved])
+            with self.assertRaises(ValueError):lan.plan(['--native-device=br1='])
+
     def test_disjoint_network_policies_stay_native_on_both_dns_hooks(self):
         row,groups,kw=self.scoped_networks()
         before=self.iptables('filter','-S')

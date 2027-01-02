@@ -335,6 +335,18 @@ class IPv6Policy(unittest.TestCase):
         for addr in ('::1',ADDRESS,GLOBAL):self.fw.listen(addr)
         return second
 
+    def test_dns_devices_keep_ipv6_exceptions_on_one_lan_only(self):
+        self.rows[0]['native_macs']='02:11:22:33:44:55,0A:11:22:33:44:56'
+        self.start_multiple()
+        lan.watch_ipv6(self.rows,PORT)
+        self.cli('verify')
+        self.assertEqual(len(self.fw.targets),4)
+        for r in self.fw.targets:
+            self.assertEqual(r.count('--mac-source'),2 if 'br0' in r else 0)
+        self.assertTrue(all('--mac-source' not in r for r in self.fw.guards))
+        self.cli('clear')
+        self.assertFalse(self.fw.targets or self.fw.guards)
+
     def test_multiple_custom_lans_get_separate_scopes_and_full_cleanup(self):
         self.start_multiple()
         lan.watch_ipv6(self.rows,PORT)

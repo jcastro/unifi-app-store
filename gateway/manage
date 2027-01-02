@@ -849,7 +849,10 @@ show() {
     for u in "${ACTIVE[@]}"; do
         echo "$u $(systemctl is-active "$u" || true) / $(systemctl is-enabled "$u" 2>/dev/null || true)"
     done
-    if [[ -f $D/lan.json ]]; then cat "$D/lan.json"; echo; fi
+    if [[ -f $D/lan.json ]]; then
+        sed -E 's/"native_macs"[[:space:]]*:[[:space:]]*"[^"]*"/"native_macs":"hidden"/g' "$D/lan.json"
+        echo
+    fi
     if [[ -f $D/scope ]]; then
         log "Selective DNS configured for $(cat "$D/scope")"
     fi
@@ -2354,6 +2357,14 @@ restore_previous() {
             ! grep -Fq '    wg-dns-info|wg-dns-set)' "$D/$prev/manage"; then
         die 'Disable WireGuard DNS before rolling back to a manager without this option.'
     fi
+    if ! grep -Fq -- '--native-device=' "$D/$prev/manage"; then
+        local saved_dns
+        for saved_dns in "$D/lan.json" "$D/lan-paused.json"; do
+            if [[ -f $saved_dns ]] && grep -Fq '"native_macs"' "$saved_dns"; then
+                die 'Remove DNS exceptions before rolling back to this older manager.'
+            fi
+        done
+    fi
     restart=$(rollback_restarts "$backup" "$prev" "$failed")
     if [[ $failed != "$prev" ]] && has_ag && previous_panel_rejected "$D/$prev"; then
         [[ $backup == "$D/pending" ]] ||
@@ -3071,10 +3082,17 @@ edit_dns() {
         -s $D/lan.json && ! -L $D/lan.json && ! -e $D/scope &&
         $(sha256sum "$D/lan.json" | cut -d' ' -f1) == "$digest" ]] || die 'DNS settings changed. Reopen the menu.'
     verify_release "$C"
+    local devices=no
+    if [[ ${1:-} == --native-device=* ]]; then
+        [[ $# == 1 && ! -e $D/ipv6-deferred && ! -L $D/ipv6-deferred && ! -e $D/tsdns.json ]] ||
+            die 'Wait for IPv6 recovery or review the DNS configuration first.'
+        devices=yes
+        if [[ -e $D/lan6.json ]]; then multi_dns ipv6-verify; fi
+    fi
     multi_dns verify "$@"
     # Check before pausing DNS, then recheck the committed selection in
     # ipv6_sync in case the live prefix or policy changed during the edit.
-    if [[ -e $D/lan6.json || -e $D/ipv6-deferred ]]; then
+    if [[ $devices == no && ( -e $D/lan6.json || -e $D/ipv6-deferred ) ]]; then
         multi_dns ipv6-edit-check "$@" >/dev/null
     fi
     multi_dns dns-journal begin
@@ -3083,7 +3101,16 @@ edit_dns() {
     systemctl stop "$LAN"
     clear_rules
     multi_dns replace "$@"
-    ipv6_sync edit
+    if [[ $devices == yes ]]; then
+        # The listener selection stays intact. Only rebuild the redirects.
+        systemctl start "$LAN"
+        wait_rules
+        ipv6_wait
+        multi_dns dns-journal finish
+        trap - EXIT INT TERM HUP
+    else
+        ipv6_sync edit
+    fi
 }
 finish_removal() {
     local app rel old unit path done_dir

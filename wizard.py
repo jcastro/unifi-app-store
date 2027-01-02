@@ -850,7 +850,7 @@ def domain_routes(ssh):
 
 def domain_route_advice(ssh):
     if domain_routes(ssh):
-        note('UniFi domain routes may miss AdGuard replies. Keep affected LANs on UniFi DNS.',tone='gold')
+        note('UniFi domain routes may miss AdGuard replies. Keep affected LANs on UniFi DNS. For a single client, use DNS exceptions after setup.',tone='gold')
 
 
 def dns_picker(labels,networks,*,ssh,initial=None):
@@ -1106,7 +1106,7 @@ def show_dhcp(ssh,scopes,*,review=False,app='AdGuard Home'):
     issues=[r for r in rows if r[0]!='ok']
     pbr=domain_routes(ssh)
     if pbr:
-        note('Domain routes detected. Check VPN routing before changing DHCP. Keep affected LANs on UniFi DNS.',tone='gold')
+        note('Domain routes detected. Check VPN routing before changing DHCP. Keep affected LANs on UniFi DNS. For a single client, use DNS exceptions after setup.',tone='gold')
     if not issues:
         note('DHCP DNS · All selected networks already use their gateway only.',tone='green')
         return
@@ -3235,6 +3235,8 @@ def adguard_actions(facts,can_activate):
     if not facts.custom:
         if getattr(facts,'edit_dns',False):
             items.append(('Change DNS networks','edit-dns',''))
+            if callable(getattr(facts,'device_menu',None)):
+                items.append(('DNS exceptions','dns-exceptions',''))
         elif can_activate:
             items.append(('Enable DNS for configured networks','activate',''))
         if getattr(facts,'wg_dns',False) is True and not facts.legacy_filter:
@@ -3433,7 +3435,7 @@ def maintenance_choice(facts,offline,can_activate,*,terminal=None):
                   'legacy':'The previous manager must be updated before applying settings.'}.get(
                       facts.movistar_mode,'Configured · starts automatically after a reboot.'))
         sections={}
-        groups={'netbird-clear':'Removal','netbird-info':'Connection','netbird-link':'Connection','stopliga-clear':'Removal','movistar-clear':'Removal','dashboard':'Dashboard','panel-access':'Dashboard','edit-dns':'DNS filtering',
+        groups={'netbird-clear':'Removal','netbird-info':'Connection','netbird-link':'Connection','stopliga-clear':'Removal','movistar-clear':'Removal','dashboard':'Dashboard','panel-access':'Dashboard','edit-dns':'DNS filtering','dns-exceptions':'DNS filtering',
                 'wg-dns':'DNS filtering','ipv6':'DNS filtering','activate':'DNS filtering','dns-off':'DNS filtering','ts-info':'Connection',
                 'ts':'Connection','app-update':'Updates','remove-app':'Removal',
                 'purge':'Removal','uninstall':'Removal'}
@@ -3483,6 +3485,7 @@ def local_dns_action(act,run,facts,dns_setup):
         note('Choose Updates → Update and keep selected apps and data. Then reopen AdGuard Home.')
         return
     try:
+        if act=='dns-exceptions':return facts.device_menu()
         if act in ('activate','edit-dns'):
             return dns_setup()
         heading('Restore UniFi DNS for local devices?',danger=True)
@@ -3967,7 +3970,7 @@ def maintenance(ssh,run,facts,host,offline=False,dns_setup=None,*,terminal=None)
         return
     if act=='panel-access':return change_panel(ssh,facts)
     if act=='wg-dns':return wireguard_menu(ssh)
-    if act in ('activate','edit-dns','dns-off'):
+    if act in ('activate','edit-dns','dns-exceptions','dns-off'):
         return local_dns_action(act,run,facts,dns_setup)
     if act=='automatic':
         if not facts.unified_updates or REGISTRY.local:
